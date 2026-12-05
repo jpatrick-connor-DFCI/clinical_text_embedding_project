@@ -1,7 +1,9 @@
 #!/bin/bash
 
 #SBATCH --job-name=note_transformer_os
-#SBATCH --partition=normal
+#SBATCH --partition=gpu-l40s
+#SBATCH --qos=gpu_required
+#SBATCH --gres=gpu:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
@@ -16,19 +18,21 @@
 #   ANCHOR       treatment (default) or sequencing
 #   COHORT       text (default; the Cox text cohort and its exact 20% test split) or all
 #   TAG          run label under <scheme_results_dir>/note_transformer/<TAG>/ (default: default)
-#   NUM_TRIALS   random-search trials (default 20; use 5 on CPU)
+#   NUM_TRIALS   random-search trials (default 20 on GPU; use 5 on CPU)
 #   STAGE        search | train | test | all (default all = search then test)
-#   DEVICE       auto (default) | cpu | cuda
+#   DEVICE       cuda (default; fails if no GPU is visible) | auto | cpu
 #   CHECKPOINT   optional explicit checkpoint; only valid with STAGE=test
 #   OVERWRITE    1 to replace existing inputs and stage outputs
 #   RESUME       1 to resume a partly finished search or fit
+#   MAX_PATIENTS optional patient subset for smoke runs (>=20; own inputs_smoke<N>/ dir, skips Cox split check)
+#   N_EPOCHS     optional num_epochs override (smoke runs)
 #   PROJECT_ROOT, CONDA_ENV_PREFIX, PYTHON_BIN, CTEP_DATA_PATH as in array_full_cohort_run.sh
 ANCHOR=${ANCHOR:-treatment}
 COHORT=${COHORT:-text}
 TAG=${TAG:-default}
 NUM_TRIALS=${NUM_TRIALS:-20}
 STAGE=${STAGE:-all}
-DEVICE=${DEVICE:-auto}
+DEVICE=${DEVICE:-cuda}
 
 PROJECT_ROOT=${PROJECT_ROOT:-/data/gusev/USERS/jpconnor/code/clinical_text_embedding_project}
 
@@ -66,6 +70,22 @@ export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-$THREADS}
 
 mkdir -p slurm/note_transformer
 
+# GPU check: log what the job sees, and fail fast if CUDA was requested but is not visible.
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi || true
+fi
+"$PYTHON_BIN" -c "
+import torch
+ok = torch.cuda.is_available()
+print(f'torch {torch.__version__}  cuda_available={ok}  device={torch.cuda.get_device_name(0) if ok else None}')
+"
+if [[ "$DEVICE" == "cuda" ]]; then
+  "$PYTHON_BIN" -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" || {
+    echo "DEVICE=cuda but no CUDA device is visible (check --gres=gpu:1 / partition). Use DEVICE=cpu for a CPU run."
+    exit 1
+  }
+fi
+
 if [[ "$COHORT" != "text" && "$COHORT" != "all" ]]; then
   echo "COHORT must be text or all, got: $COHORT"
   exit 1
@@ -79,10 +99,10 @@ fi
 # in inputs_all/ and is never picked up by the runner's default lookup.
 INPUTS_DIR=$("$PYTHON_BIN" -c "
 from pipelines.note_transformer.prepare_os_inputs import default_inputs_dir
-print(default_inputs_dir('$ANCHOR', '$COHORT', None))
+print(default_inputs_dir('$ANCHOR', '$COHORT', ${MAX_PATIENTS:-None}))
 ")
 echo "Anchor=$ANCHOR cohort=$COHORT tag=$TAG stage=$STAGE device=$DEVICE trials=$NUM_TRIALS threads=$THREADS"
-echo "Inputs: $INPUTS_DIR"
+echo "Inputs: $INPUTS_DIR  max_patients=${MAX_PATIENTS:-all}  n_epochs=${N_EPOCHS:-config}"
 
 PREPARE_FLAGS=()
 RUN_FLAGS=()
@@ -92,6 +112,12 @@ if [[ "${OVERWRITE:-0}" == "1" ]]; then
 fi
 if [[ "${RESUME:-0}" == "1" ]]; then
   RUN_FLAGS+=(--resume)
+fi
+if [[ -n "${MAX_PATIENTS:-}" ]]; then
+  PREPARE_FLAGS+=(--max-patients "$MAX_PATIENTS")
+fi
+if [[ -n "${N_EPOCHS:-}" ]]; then
+  RUN_FLAGS+=(--n-epochs "$N_EPOCHS")
 fi
 if [[ -n "${CHECKPOINT:-}" ]]; then
   RUN_FLAGS+=(--checkpoint "$CHECKPOINT")

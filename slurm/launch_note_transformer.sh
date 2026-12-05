@@ -10,12 +10,14 @@
 #   bash slurm/launch_note_transformer.sh
 #   NUM_TRIALS=5 TAG=cpu_trial bash slurm/launch_note_transformer.sh
 #   ANCHOR=sequencing bash slurm/launch_note_transformer.sh
+#   MAX_PATIENTS=200 N_EPOCHS=2 NUM_TRIALS=1 TAG=gpu_smoke TIME_LIMIT=01:00:00 bash slurm/launch_note_transformer.sh
 #   STAGE=test CHECKPOINT=/path/to/best_model.pt bash slurm/launch_note_transformer.sh
 #
-# GPU run. GPU_GRES adds --gres to the submission. The partition name is cluster
-# specific, so there is no default for it here:
-#   GPU_GRES=gpu:1 PARTITION=<gpu-partition> bash slurm/launch_note_transformer.sh
-# With DEVICE=auto (the default) the runner uses CUDA when it is visible. If a CUDA
+# Defaults target the GPU partition: --partition=gpu-l40s --qos=gpu_required --gres=gpu:1,
+# DEVICE=cuda (the job exits if no GPU is visible). MEMORY is CPU RAM, not GPU memory.
+# CPU fallback (empty QOS / GPU_GRES clear the job script's GPU #SBATCH lines):
+#   PARTITION=normal QOS= GPU_GRES= DEVICE=cpu NUM_TRIALS=5 bash slurm/launch_note_transformer.sh
+# CPU_QOS (default: normal) is the QOS passed when QOS is empty. If a CUDA
 # kernel rejects deterministic mode, add --allow-nondeterministic by running the runner
 # directly; the launcher does not expose it on purpose.
 
@@ -27,9 +29,11 @@ COHORT="${COHORT:-text}"
 TAG="${TAG:-default}"
 NUM_TRIALS="${NUM_TRIALS:-20}"
 STAGE="${STAGE:-all}"
-DEVICE="${DEVICE:-auto}"
-PARTITION="${PARTITION:-normal}"
-GPU_GRES="${GPU_GRES:-}"
+DEVICE="${DEVICE:-cuda}"
+PARTITION="${PARTITION-gpu-l40s}"
+QOS="${QOS-gpu_required}"
+CPU_QOS="${CPU_QOS:-normal}"
+GPU_GRES="${GPU_GRES-gpu:1}"
 CPUS_PER_TASK="${CPUS_PER_TASK:-8}"
 MEMORY="${MEMORY:-64G}"
 TIME_LIMIT="${TIME_LIMIT:-24:00:00}"
@@ -38,13 +42,22 @@ SBATCH_ARGS=()
 if [[ -n "$PARTITION" ]]; then
     SBATCH_ARGS+=(--partition="$PARTITION")
 fi
+# Command-line flags override the job script's #SBATCH lines; empty values must be
+# overridden explicitly, or the script's --qos=gpu_required / --gres=gpu:1 stay in force.
+if [[ -n "$QOS" ]]; then
+    SBATCH_ARGS+=(--qos="$QOS")
+else
+    SBATCH_ARGS+=(--qos="$CPU_QOS")
+fi
 if [[ -n "$GPU_GRES" ]]; then
     SBATCH_ARGS+=(--gres="$GPU_GRES")
+else
+    SBATCH_ARGS+=(--gres=none)
 fi
 
 echo "Anchor / cohort: $ANCHOR / $COHORT   tag: $TAG   stage: $STAGE"
-echo "Trials:          $NUM_TRIALS   device: $DEVICE"
-echo "Resources:       ${CPUS_PER_TASK} CPUs, ${MEMORY}, ${TIME_LIMIT}${GPU_GRES:+, gres=$GPU_GRES}, partition=${PARTITION:-default}"
+echo "Trials:          $NUM_TRIALS   device: $DEVICE   max_patients: ${MAX_PATIENTS:-all}   n_epochs: ${N_EPOCHS:-config}"
+echo "Resources:       ${CPUS_PER_TASK} CPUs, ${MEMORY}, ${TIME_LIMIT}${GPU_GRES:+, gres=$GPU_GRES}, partition=${PARTITION:-default}, qos=${QOS:-$CPU_QOS}"
 
 # #SBATCH --output/--error in the job script are relative to the submission directory;
 # absolute paths here make the log location independent of where this launcher is run.
@@ -56,5 +69,5 @@ sbatch \
     --time="$TIME_LIMIT" \
     --output="$PROJECT_ROOT/slurm/note_transformer/%j.out" \
     --error="$PROJECT_ROOT/slurm/note_transformer/%j.err" \
-    --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",ANCHOR="$ANCHOR",COHORT="$COHORT",TAG="$TAG",NUM_TRIALS="$NUM_TRIALS",STAGE="$STAGE",DEVICE="$DEVICE",CHECKPOINT="${CHECKPOINT:-}",OVERWRITE="${OVERWRITE:-0}",RESUME="${RESUME:-0}" \
+    --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",ANCHOR="$ANCHOR",COHORT="$COHORT",TAG="$TAG",NUM_TRIALS="$NUM_TRIALS",STAGE="$STAGE",DEVICE="$DEVICE",CHECKPOINT="${CHECKPOINT:-}",OVERWRITE="${OVERWRITE:-0}",RESUME="${RESUME:-0}",MAX_PATIENTS="${MAX_PATIENTS:-}",N_EPOCHS="${N_EPOCHS:-}" \
     "$PROJECT_ROOT/slurm/note_transformer_job.sh"

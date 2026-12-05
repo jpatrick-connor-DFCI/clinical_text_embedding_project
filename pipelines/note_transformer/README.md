@@ -82,7 +82,14 @@ Standalone `test` uses `--checkpoint` if given, otherwise the only existing chec
 for other stages. Other flags: `--config`, `--landmarks`, `--n-epochs`, `--tag`, `--inputs-dir`,
 `--resume`, `--overwrite` (mutually exclusive) and `--allow-nondeterministic`.
 
-For the cluster, `slurm/launch_note_transformer.sh` submits `slurm/note_transformer_job.sh`. The notebook
+For the cluster, `slurm/launch_note_transformer.sh` submits `slurm/note_transformer_job.sh`. By default the job runs on the GPU partition
+(`--partition=gpu-l40s --qos=gpu_required --gres=gpu:1`, 8 CPUs, 64G CPU RAM, `DEVICE=cuda`), and it exits if no GPU is visible:
+
+```bash
+bash slurm/launch_note_transformer.sh                                   # GPU (default)
+PARTITION=normal QOS= GPU_GRES= DEVICE=cpu NUM_TRIALS=5 bash slurm/launch_note_transformer.sh  # CPU
+```
+ The notebook
 `notebooks/2_models/07_note_transformer_os.ipynb` drives the same modules.
 
 ## Outputs
