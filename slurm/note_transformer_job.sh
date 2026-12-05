@@ -26,7 +26,8 @@
 #   RESUME       1 to resume a partly finished search or fit
 #   MAX_PATIENTS optional patient subset for smoke runs (>=20; own inputs_smoke<N>/ dir, skips Cox split check)
 #   N_EPOCHS     optional num_epochs override (smoke runs)
-#   PROJECT_ROOT, CONDA_ENV_PREFIX, PYTHON_BIN, CTEP_DATA_PATH as in array_full_cohort_run.sh
+#   CONDA_ENV_PREFIX defaults to the GPU env clinical_notes_gpu (built from environment.yml)
+#   PROJECT_ROOT, PYTHON_BIN, CTEP_DATA_PATH as in array_full_cohort_run.sh
 ANCHOR=${ANCHOR:-treatment}
 COHORT=${COHORT:-text}
 TAG=${TAG:-default}
@@ -44,7 +45,7 @@ fi
 cd "$PROJECT_ROOT" || { echo "Failed to cd into $PROJECT_ROOT"; exit 1; }
 export PYTHONPATH="$PROJECT_ROOT"
 
-CONDA_ENV_PREFIX=${CONDA_ENV_PREFIX:-/data/gusev/USERS/jpconnor/conda/envs/clinical_notes_project}
+CONDA_ENV_PREFIX=${CONDA_ENV_PREFIX:-/data/gusev/USERS/jpconnor/conda/envs/clinical_notes_gpu}
 PYTHON_BIN=${PYTHON_BIN:-$CONDA_ENV_PREFIX/bin/python}
 if [[ ! -x "$PYTHON_BIN" ]]; then
   echo "Python executable not found: $PYTHON_BIN"
