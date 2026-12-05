@@ -3,8 +3,7 @@ channels:
   - conda-forge
   - bioconda
 dependencies:
-  # Keep Python on a version with prebuilt GPU packages. This avoids compiling
-  # flash-attn locally during environment creation.
+  # Keep Python on a version with prebuilt GPU packages.
   - python=3.12
 
   # Pin the CUDA runtime version and explicitly request the GPU build of PyTorch.
@@ -13,7 +12,10 @@ dependencies:
   # without a GPU (e.g. a login node), set CONDA_OVERRIDE_CUDA=12.9.
   - cuda-version=12.9
   - pytorch-gpu
-  - flash-attn=2.8.3
+  # flash-attn is intentionally omitted: it is only needed by
+  # pipelines/preprocessing/generate_clinical_embeddings.py (FlashAttention-2), and
+  # its builds force the newest CUDA/glibc stack. Install it separately in an
+  # embedding-generation env if regenerating embeddings.
 
   # Clinical embedding pipeline dependencies.
   - numpy
