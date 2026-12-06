@@ -17,7 +17,9 @@
 # DEVICE=cuda (the job exits if no GPU is visible). MEMORY is CPU RAM, not GPU memory.
 # CPU fallback (empty QOS / GPU_GRES clear the job script's GPU #SBATCH lines):
 #   PARTITION=normal QOS= GPU_GRES= DEVICE=cpu NUM_TRIALS=5 bash slurm/launch_note_transformer.sh
-# CPU_QOS (default: normal) is the QOS passed when QOS is empty. If a CUDA
+# CPU_QOS (default: normal) is the QOS passed when QOS is empty.
+# GPU jobs are capped at 8h walltime. If a run hits the limit, relaunch with the same TAG
+# and RESUME=1 to continue the search/fit. If a CUDA
 # kernel rejects deterministic mode, add --allow-nondeterministic by running the runner
 # directly; the launcher does not expose it on purpose.
 
@@ -36,7 +38,7 @@ CPU_QOS="${CPU_QOS:-normal}"
 GPU_GRES="${GPU_GRES-gpu:1}"
 CPUS_PER_TASK="${CPUS_PER_TASK:-8}"
 MEMORY="${MEMORY:-64G}"
-TIME_LIMIT="${TIME_LIMIT:-24:00:00}"
+TIME_LIMIT="${TIME_LIMIT:-08:00:00}"  # gpu-l40s / gpu_required max walltime is 8h
 
 SBATCH_ARGS=()
 if [[ -n "$PARTITION" ]]; then
