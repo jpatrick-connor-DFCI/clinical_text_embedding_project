@@ -111,6 +111,7 @@ Not a pipeline stage. These notebooks only read existing inputs, outputs and log
 | # | Notebook | Tier | Notes |
 |---|---|---|---|
 | 01 | [`6_debugging/01_brain_met_full_cohort_raw_data.ipynb`](6_debugging/01_brain_met_full_cohort_raw_data.ipynb) | cluster CPU | Debugs the `death_met:brainM` full-cohort (pooled-note Cox) run. Covers the array-task log block and traceback, the skipped-events report, `full_cohort/brainM/` outputs, the raw `clinical_to_brain_met.csv` table and how `brainM` is built from it, `brainM`/`tt_brainM` in the prediction df against the other met sites, the run's cohort filters step by step, and split, CV-fold and AUC eval-time coverage. An optional single-fold Coxnet fit shows the warnings the grid hides. Compares counts with the other `death_met` endpoints. |
+| 02 | [`6_debugging/02_brain_met_final_model_rerun.ipynb`](6_debugging/02_brain_met_final_model_rerun.ipynb) | cluster CPU, ~32 GB | Refits only the final brainM text model: same cohort and design matrix as `run_full_cohort_event`, same 80/20 split, CV folds and eval times (checked against the run's `text_ipcw_reference.csv.gz`), the CV ranking from the saved `text_val.csv`, and the pipeline's own `_fit_final_model`. Runs each part of the test scoring on its own, can rerun the base model, and writes only to `full_cohort/brainM/debug_final_model/`. |
 
 ## Splitting feature comparisons between Slurm and a notebook
 
