@@ -1,6 +1,9 @@
-"""Prepare the note-level inputs for the note-survival transformer (overall survival).
+"""Prepare the note-level inputs for the note-survival transformer.
 
-Maps the repo's note store and death_met survival cohort onto the transformer
+The endpoint defaults to overall survival (``--scheme death_met --event death``); any
+``<scheme>:<event>`` with a ``tt_<event>`` column works, e.g. ``death_met:brainM`` or ``vte:vte``.
+
+Maps the repo's note store and the scheme's survival cohort onto the transformer
 package's five-file contract (see ``pipelines/note_transformer/docs/DATA_FORMAT.md``):
 
     notes.npy, notes.csv, outcomes.csv, splits.csv, [patients.csv], prepare_manifest.json
@@ -8,10 +11,10 @@ package's five-file contract (see ``pipelines/note_transformer/docs/DATA_FORMAT.
 Cohorts
 -------
 text  Replays the Cox text-model cohort (embedding prediction df joined to the cancer-type
-      df, ``tt_death > 0``, finite features) in Cox row order, so the 20% test split can be
+      df, ``tt_<event> > 0``, finite features) in Cox row order, so the 20% test split can be
       reproduced exactly (``train_test_split(test_size=0.2, stratify=event, random_state=1234)``)
-      and verified against ``full_cohort/death/text_ipcw_reference.csv.gz``.
-all   Every ``death_met_surv_df`` patient with a valid ``tt_death``; uses its own split.
+      and verified against ``full_cohort/<event>/text_ipcw_reference.csv.gz``.
+all   Every ``<scheme>_surv_df`` patient with a valid ``tt_<event>``; uses its own split.
 
 Note availability
 -----------------
@@ -25,6 +28,7 @@ Usage (from the repo root):
 
     python -m pipelines.note_transformer.prepare_os_inputs --anchor treatment
     python -m pipelines.note_transformer.prepare_os_inputs --max-patients 300   # smoke set
+    python -m pipelines.note_transformer.prepare_os_inputs --scheme death_met --event brainM
 """
 
 import argparse
@@ -43,7 +47,7 @@ from sklearn.model_selection import train_test_split
 
 from anchors import ANCHORS, DEFAULT_ANCHOR, age_col
 from config import NOTES_PATH, SURV_PATH
-from schemes import embedding_file, full_cohort_event_dir, scheme_results_dir
+from schemes import SCHEMES, embedding_file, full_cohort_event_dir, scheme_results_dir
 from pipelines.training.slurm_array_utils import (
     build_full_prediction_df,
     filter_event_rows,
@@ -52,9 +56,12 @@ from pipelines.training.slurm_array_utils import (
     _feature_file,
 )
 
-SCHEME = "death_met"
-EVENT = "death"
-TT_COL = "tt_death"
+DEFAULT_SCHEME = "death_met"
+DEFAULT_EVENT = "death"
+# Back-compat aliases for the default (overall survival) endpoint.
+SCHEME = DEFAULT_SCHEME
+EVENT = DEFAULT_EVENT
+TT_COL = f"tt_{DEFAULT_EVENT}"
 SCHEMA_VERSION = 1
 COX_TEST_FRAC = 0.2
 COX_TEST_SEED = 1234
@@ -72,14 +79,14 @@ BASE_FILES = ["notes.npy", "notes.csv", "outcomes.csv", "splits.csv", MANIFEST_N
 # --------------------------------------------------------------------------- paths
 
 
-def _suffixed_surv_file(anchor: str) -> str:
-    return os.path.basename(embedding_file(SCHEME, anchor)).replace(
+def _suffixed_surv_file(anchor: str, scheme: str = DEFAULT_SCHEME) -> str:
+    return os.path.basename(embedding_file(scheme, anchor)).replace(
         "_embedding_prediction_df", "_surv_df"
     )
 
 
-def surv_path(anchor: str) -> str:
-    return os.path.join(SURV_PATH, _suffixed_surv_file(anchor))
+def surv_path(anchor: str, scheme: str = DEFAULT_SCHEME) -> str:
+    return os.path.join(SURV_PATH, _suffixed_surv_file(anchor, scheme))
 
 
 def notes_meta_path() -> str:
@@ -90,48 +97,81 @@ def notes_array_path() -> str:
     return os.path.join(NOTES_PATH, NOTES_ARRAY_FILE)
 
 
-def ipcw_reference_path(anchor: str) -> str:
-    return os.path.join(full_cohort_event_dir(SCHEME, EVENT, anchor), "text_ipcw_reference.csv.gz")
+def ipcw_reference_path(anchor: str, scheme: str = DEFAULT_SCHEME, event: str = DEFAULT_EVENT) -> str:
+    return os.path.join(full_cohort_event_dir(scheme, event, anchor), "text_ipcw_reference.csv.gz")
 
 
-def default_inputs_dir(anchor: str, cohort: str, max_patients: int | None) -> str:
+def transformer_root(anchor: str, scheme: str = DEFAULT_SCHEME, event: str = DEFAULT_EVENT) -> str:
+    """``<scheme results>/note_transformer`` for overall survival, ``note_transformer_<event>`` otherwise."""
+    name = "note_transformer" if event == DEFAULT_EVENT else f"note_transformer_{event}"
+    return os.path.join(scheme_results_dir(scheme, anchor), name)
+
+
+def default_inputs_dir(
+    anchor: str,
+    cohort: str,
+    max_patients: int | None,
+    scheme: str = DEFAULT_SCHEME,
+    event: str = DEFAULT_EVENT,
+) -> str:
     name = "inputs" if cohort == "text" else "inputs_all"
     if max_patients:
         name = f"inputs_smoke{max_patients}" if cohort == "text" else f"inputs_all_smoke{max_patients}"
-    return os.path.join(scheme_results_dir(SCHEME, anchor), "note_transformer", name)
+    return os.path.join(transformer_root(anchor, scheme, event), name)
 
 
 # --------------------------------------------------------------------------- cohorts
 
 
-def build_cox_text_cohort(anchor: str) -> tuple[pl.DataFrame, list[str]]:
+def _standardize(df: pl.DataFrame, event: str, static_cols: list[str]) -> pl.DataFrame:
+    """Cohort frame with generic ``event`` / ``time`` columns, whatever the endpoint."""
+    return df.select(
+        "DFCI_MRN",
+        pl.col(event).alias("event"),
+        pl.col(f"tt_{event}").alias("time"),
+        *static_cols,
+    )
+
+
+def build_cox_text_cohort(
+    anchor: str, scheme: str = DEFAULT_SCHEME, event: str = DEFAULT_EVENT
+) -> tuple[pl.DataFrame, list[str]]:
     """Replay the Cox text-model cohort in Cox row order.
 
     Mirrors ``pipelines/training/run_full_cohort_event.py``: build the prediction df,
-    keep valid ``tt_death`` rows, drop constant columns, then require all features finite.
-    Returns ``(cohort, static_columns)`` with ``DFCI_MRN, death, tt_death`` plus the static
+    keep valid ``tt_<event>`` rows, drop constant columns, then require all features finite.
+    Returns ``(cohort, static_columns)`` with ``DFCI_MRN, event, time`` plus the static
     covariates that survived the constant-column filter.
     """
-    full_df, type_cols, embed_cols, _ = build_full_prediction_df(SCHEME, anchor)
-    df = filter_event_rows(full_df, EVENT)
+    tt_col = f"tt_{event}"
+    full_df, type_cols, embed_cols, _ = build_full_prediction_df(scheme, anchor)
+    df = filter_event_rows(full_df, event)
     base_vars = ["GENDER", age_col(anchor)]
     feature_cols = base_vars + type_cols + embed_cols
-    df, dropped = validate_cox_inputs(df, EVENT, TT_COL, feature_cols, label=f"{SCHEME}:{EVENT}")
+    df, dropped = validate_cox_inputs(df, event, tt_col, feature_cols, label=f"{scheme}:{event}")
     feature_cols = [c for c in feature_cols if c not in dropped]
-    required = feature_cols + [EVENT, TT_COL]
+    required = feature_cols + [event, tt_col]
     df = df.filter(pl.all_horizontal([pl.col(c).cast(pl.Float64, strict=False).is_finite() for c in required]))
     static_cols = [c for c in base_vars + type_cols if c in df.columns and c not in dropped]
-    return df.select(["DFCI_MRN", EVENT, TT_COL, *static_cols]), static_cols
+    return _standardize(df, event, static_cols), static_cols
 
 
-def build_all_cohort(anchor: str) -> tuple[pl.DataFrame, list[str]]:
-    """Every death_met_surv_df patient with a valid tt_death; cancer types left-joined."""
-    surv = pl.read_parquet(surv_path(anchor))
-    df = filter_event_rows(surv, EVENT)
+def build_all_cohort(
+    anchor: str, scheme: str = DEFAULT_SCHEME, event: str = DEFAULT_EVENT
+) -> tuple[pl.DataFrame, list[str]]:
+    """Every ``<scheme>_surv_df`` patient with a valid ``tt_<event>``; cancer types left-joined.
+
+    Cancer types are joined before the event filter so event-specific exclusions that need
+    them (brainM drops primary brain cancers) apply here as in the Cox cohort.
+    """
+    surv = pl.read_parquet(surv_path(anchor, scheme))
     cancer_type_df, type_cols = load_cancer_type_df(anchor)
-    df = df.join(cancer_type_df.select(["DFCI_MRN"] + type_cols), on="DFCI_MRN", how="left")
+    df = surv.join(
+        cancer_type_df.select(["DFCI_MRN"] + type_cols), on="DFCI_MRN", how="left", maintain_order="left"
+    )
+    df = filter_event_rows(df, event)
     static_cols = [c for c in ["GENDER", age_col(anchor), *type_cols] if c in df.columns]
-    return df.select(["DFCI_MRN", EVENT, TT_COL, *static_cols]), static_cols
+    return _standardize(df, event, static_cols), static_cols
 
 
 def subsample_cohort(cohort: pl.DataFrame, n: int, seed: int) -> pl.DataFrame:
@@ -140,7 +180,7 @@ def subsample_cohort(cohort: pl.DataFrame, n: int, seed: int) -> pl.DataFrame:
         return cohort
     idx = np.arange(cohort.height)
     keep, _ = train_test_split(
-        idx, train_size=n, stratify=cohort[EVENT].cast(pl.Int64).to_numpy(), random_state=seed
+        idx, train_size=n, stratify=cohort["event"].cast(pl.Int64).to_numpy(), random_state=seed
     )
     return cohort[np.sort(keep)]
 
@@ -148,7 +188,7 @@ def subsample_cohort(cohort: pl.DataFrame, n: int, seed: int) -> pl.DataFrame:
 def split_patients(cohort: pl.DataFrame, val_frac: float, seed: int) -> dict[str, np.ndarray]:
     """Cox test split first (fixed 20%, seed 1234), then val carved from train+val."""
     idx = np.arange(cohort.height)
-    event = cohort[EVENT].cast(pl.Int64).to_numpy()
+    event = cohort["event"].cast(pl.Int64).to_numpy()
     idx_trainval, idx_test = train_test_split(
         idx, test_size=COX_TEST_FRAC, stratify=event, random_state=COX_TEST_SEED
     )
@@ -158,9 +198,11 @@ def split_patients(cohort: pl.DataFrame, val_frac: float, seed: int) -> dict[str
     return {"train": idx_train, "val": idx_val, "test": idx_test}
 
 
-def cox_trainval_ids(anchor: str) -> set[int] | None:
+def cox_trainval_ids(
+    anchor: str, scheme: str = DEFAULT_SCHEME, event: str = DEFAULT_EVENT
+) -> set[int] | None:
     """Train+val MRNs recorded by the Cox run (test row ``reference_ids``), or None if absent."""
-    path = ipcw_reference_path(anchor)
+    path = ipcw_reference_path(anchor, scheme, event)
     if not os.path.exists(path):
         return None
     ref = pl.read_csv(path, infer_schema_length=0)
@@ -171,12 +213,17 @@ def cox_trainval_ids(anchor: str) -> set[int] | None:
 
 
 def assert_split_matches_cox(
-    cohort: pl.DataFrame, split_idx: dict[str, np.ndarray], anchor: str, allow_mismatch: bool
+    cohort: pl.DataFrame,
+    split_idx: dict[str, np.ndarray],
+    anchor: str,
+    allow_mismatch: bool,
+    scheme: str = DEFAULT_SCHEME,
+    event: str = DEFAULT_EVENT,
 ) -> str:
     """Return the split_check status; raise on a mismatch unless allowed."""
-    ref = cox_trainval_ids(anchor)
+    ref = cox_trainval_ids(anchor, scheme, event)
     if ref is None:
-        print(f"[note] {ipcw_reference_path(anchor)} not found; Cox split not verified.")
+        print(f"[note] {ipcw_reference_path(anchor, scheme, event)} not found; Cox split not verified.")
         return "reference_absent"
     mrns = cohort["DFCI_MRN"].to_numpy()
     ours = {int(m) for m in mrns[np.concatenate([split_idx["train"], split_idx["val"]])]}
@@ -300,7 +347,7 @@ def write_tables(
         pl.lit(EMBEDDING_MODEL_ID).alias("embedding_model_id"),
     ).write_csv(os.path.join(out_dir, "notes.csv"))
     cohort.select(
-        pid, pl.col(TT_COL).cast(pl.Float64).alias("time"), pl.col(EVENT).cast(pl.Int64).alias("event")
+        pid, pl.col("time").cast(pl.Float64), pl.col("event").cast(pl.Int64)
     ).write_csv(os.path.join(out_dir, "outcomes.csv"))
     labels = np.empty(cohort.height, dtype=object)
     for name, idx in split_idx.items():
@@ -326,15 +373,16 @@ def _file_sig(path: str | None) -> dict | None:
 
 def preparation_signature(args, anchor: str) -> dict:
     """Everything that changes the data semantics (chunk size deliberately excluded)."""
+    scheme, event = args.scheme, args.event
     sources = {
         "notes_metadata": _file_sig(notes_meta_path()),
         "notes_array": _file_sig(notes_array_path()),
-        "surv_df": _file_sig(surv_path(anchor)),
+        "surv_df": _file_sig(surv_path(anchor, scheme)),
         "cancer_type_df": _file_sig(_feature_file("cancer_type_df.csv.gz", anchor)),
-        "ipcw_reference": _file_sig(ipcw_reference_path(anchor)),
+        "ipcw_reference": _file_sig(ipcw_reference_path(anchor, scheme, event)),
     }
     if args.cohort == "text":
-        sources["embedding_prediction_df"] = _file_sig(os.path.join(SURV_PATH, embedding_file(SCHEME, anchor)))
+        sources["embedding_prediction_df"] = _file_sig(os.path.join(SURV_PATH, embedding_file(scheme, anchor)))
     sig = {
         "schema_version": SCHEMA_VERSION,
         "anchor": anchor,
@@ -351,6 +399,10 @@ def preparation_signature(args, anchor: str) -> dict:
         "embedding_model_id": EMBEDDING_MODEL_ID,
         "sources": sources,
     }
+    # The endpoint is recorded only when it is not the default (overall survival), so OS bundles
+    # prepared before --scheme/--event existed still validate and can be resumed.
+    if (scheme, event) != (DEFAULT_SCHEME, DEFAULT_EVENT):
+        sig["scheme"], sig["event"] = scheme, event
     return json.loads(json.dumps(sig))
 
 
@@ -398,10 +450,12 @@ def write_manifest(
     static_cols: list[str],
     split_check: str,
 ) -> dict:
+    scheme = signature.get("scheme", DEFAULT_SCHEME)
+    event = signature.get("event", DEFAULT_EVENT)
     n_notes = notes.height
     days = notes["days_from_index"]
     per_split = {}
-    event = cohort[EVENT].cast(pl.Int64).to_numpy()
+    event = cohort["event"].cast(pl.Int64).to_numpy()
     for name, idx in split_idx.items():
         per_split[name] = {"patients": int(len(idx)), "events": int(event[idx].sum())}
     patients_with_notes = notes["DFCI_MRN"].n_unique()
@@ -431,10 +485,12 @@ def write_manifest(
             "positive fractional offset and are excluded at landmark 0",
         },
         "split_check": split_check,
+        "endpoint": f"{scheme}:{event}",
         "cohort_rule": (
-            "Cox text-model cohort replay (embedding prediction df + cancer types, tt_death>0, finite features)"
+            f"Cox text-model cohort replay (embedding prediction df + cancer types, "
+            f"tt_{event}>0, finite features)"
             if signature["cohort"] == "text"
-            else "all death_met_surv_df patients with valid tt_death"
+            else f"all {scheme}_surv_df patients with valid tt_{event}"
         ),
         "embedding_model_id": EMBEDDING_MODEL_ID,
     }
@@ -465,6 +521,8 @@ def _swap_in(staging: str, target: str) -> None:
 
 def _parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--scheme", default=DEFAULT_SCHEME, choices=sorted(SCHEMES))
+    p.add_argument("--event", default=DEFAULT_EVENT, help="event column; time column is tt_<event>")
     p.add_argument("--anchor", default=DEFAULT_ANCHOR, choices=sorted(ANCHORS))
     p.add_argument("--cohort", default="text", choices=["text", "all"])
     p.add_argument("--static", action=argparse.BooleanOptionalAction, default=True)
@@ -501,7 +559,9 @@ def _validate_bundle(out_dir: str, static: bool, cohort: str) -> None:
 def main(argv=None) -> int:
     args = _parse_args(argv)
     anchor = args.anchor
-    inputs_dir = os.path.abspath(args.inputs_dir or default_inputs_dir(anchor, args.cohort, args.max_patients))
+    inputs_dir = os.path.abspath(args.inputs_dir or default_inputs_dir(
+        anchor, args.cohort, args.max_patients, args.scheme, args.event
+    ))
     signature = preparation_signature(args, anchor)
 
     if os.path.exists(inputs_dir) and not args.overwrite:
@@ -521,10 +581,12 @@ def main(argv=None) -> int:
         shutil.rmtree(staging)
     os.makedirs(staging)
     try:
-        cohort, static_cols = (
-            build_cox_text_cohort(anchor) if args.cohort == "text" else build_all_cohort(anchor)
+        builder = build_cox_text_cohort if args.cohort == "text" else build_all_cohort
+        cohort, static_cols = builder(anchor, args.scheme, args.event)
+        print(
+            f"[prepare] endpoint={args.scheme}:{args.event} cohort={args.cohort} anchor={anchor}: "
+            f"{cohort.height:,} patients, {int(cohort['event'].sum()):,} events"
         )
-        print(f"[prepare] cohort={args.cohort} anchor={anchor}: {cohort.height:,} patients")
         smoke = args.max_patients is not None
         if smoke:
             cohort = subsample_cohort(cohort, args.max_patients, args.seed)
@@ -535,7 +597,9 @@ def main(argv=None) -> int:
         elif args.cohort == "all":
             split_check = "not_applicable_all_cohort"
         else:
-            split_check = assert_split_matches_cox(cohort, split_idx, anchor, args.allow_split_mismatch)
+            split_check = assert_split_matches_cox(
+                cohort, split_idx, anchor, args.allow_split_mismatch, args.scheme, args.event
+            )
 
         notes, note_counts = load_note_metadata(anchor, cohort["DFCI_MRN"].cast(pl.Int64).to_list())
         print(f"[prepare] {notes.height:,} notes for {notes['DFCI_MRN'].n_unique():,} patients")

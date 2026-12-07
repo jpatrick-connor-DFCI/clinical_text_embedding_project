@@ -2,8 +2,8 @@
 # Launch wrapper for note_transformer_job.sh.
 #
 # Submits one job that prepares the note-level inputs and runs the note-survival
-# transformer for overall survival. Environment variables accepted by the job script
-# (ANCHOR, COHORT, TAG, NUM_TRIALS, STAGE, DEVICE, CHECKPOINT, OVERWRITE, RESUME,
+# transformer (default endpoint: overall survival, death_met:death). Environment variables
+# accepted by the job script (SCHEME, EVENT, ANCHOR, COHORT, TAG, NUM_TRIALS, STAGE, DEVICE, CHECKPOINT, OVERWRITE, RESUME,
 # PROJECT_ROOT, CONDA_ENV_PREFIX, PYTHON_BIN) are forwarded.
 #
 # Usage:
@@ -26,6 +26,9 @@
 set -euo pipefail
 
 PROJECT_ROOT="${PROJECT_ROOT:-/data/gusev/USERS/jpconnor/code/clinical_text_embedding_project}"
+SCHEME="${SCHEME:-death_met}"
+EVENT="${EVENT:-death}"
+JOB_NAME="${JOB_NAME:-note_transformer_${EVENT}}"
 ANCHOR="${ANCHOR:-treatment}"
 COHORT="${COHORT:-text}"
 TAG="${TAG:-default}"
@@ -57,6 +60,7 @@ else
     SBATCH_ARGS+=(--gres=none)
 fi
 
+echo "Endpoint:        $SCHEME:$EVENT   job: $JOB_NAME"
 echo "Anchor / cohort: $ANCHOR / $COHORT   tag: $TAG   stage: $STAGE"
 echo "Trials:          $NUM_TRIALS   device: $DEVICE   max_patients: ${MAX_PATIENTS:-all}   n_epochs: ${N_EPOCHS:-config}"
 echo "Resources:       ${CPUS_PER_TASK} CPUs, ${MEMORY}, ${TIME_LIMIT}${GPU_GRES:+, gres=$GPU_GRES}, partition=${PARTITION:-default}, qos=${QOS:-$CPU_QOS}"
@@ -66,10 +70,11 @@ echo "Resources:       ${CPUS_PER_TASK} CPUs, ${MEMORY}, ${TIME_LIMIT}${GPU_GRES
 mkdir -p "$PROJECT_ROOT/slurm/note_transformer"
 sbatch \
     ${SBATCH_ARGS[@]+"${SBATCH_ARGS[@]}"} \
+    --job-name="$JOB_NAME" \
     --cpus-per-task="$CPUS_PER_TASK" \
     --mem="$MEMORY" \
     --time="$TIME_LIMIT" \
     --output="$PROJECT_ROOT/slurm/note_transformer/%j.out" \
     --error="$PROJECT_ROOT/slurm/note_transformer/%j.err" \
-    --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",ANCHOR="$ANCHOR",COHORT="$COHORT",TAG="$TAG",NUM_TRIALS="$NUM_TRIALS",STAGE="$STAGE",DEVICE="$DEVICE",CHECKPOINT="${CHECKPOINT:-}",OVERWRITE="${OVERWRITE:-0}",RESUME="${RESUME:-0}",MAX_PATIENTS="${MAX_PATIENTS:-}",N_EPOCHS="${N_EPOCHS:-}" \
+    --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",SCHEME="$SCHEME",EVENT="$EVENT",ANCHOR="$ANCHOR",COHORT="$COHORT",TAG="$TAG",NUM_TRIALS="$NUM_TRIALS",STAGE="$STAGE",DEVICE="$DEVICE",CHECKPOINT="${CHECKPOINT:-}",OVERWRITE="${OVERWRITE:-0}",RESUME="${RESUME:-0}",MAX_PATIENTS="${MAX_PATIENTS:-}",N_EPOCHS="${N_EPOCHS:-}" \
     "$PROJECT_ROOT/slurm/note_transformer_job.sh"

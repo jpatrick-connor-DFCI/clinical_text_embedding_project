@@ -89,6 +89,17 @@ For the cluster, `slurm/launch_note_transformer.sh` submits `slurm/note_transfor
 bash slurm/launch_note_transformer.sh                                   # GPU (default)
 PARTITION=normal QOS= GPU_GRES= DEVICE=cpu NUM_TRIALS=5 bash slurm/launch_note_transformer.sh  # CPU
 ```
+
+Other endpoints use the same pipeline via `--scheme/--event` (`SCHEME`/`EVENT` in SLURM). Two wrappers fix the endpoint
+and accept every other setting:
+
+```bash
+bash slurm/launch_note_transformer_lungmets.sh    # death_met:lungM (ICD-10 C78.0x/C78.2 lung/pleural mets)
+bash slurm/launch_note_transformer_vte.sh         # vte:vte (curated acute PE/DVT ICD-10 codes; prior-VTE patients excluded)
+```
+
+Non-death endpoints write to `<scheme results>/note_transformer_<event>/` (inputs and `<TAG>/` runs), so they never
+collide with the overall-survival outputs under `note_transformer/`.
  The notebook
 `notebooks/2_models/07_note_transformer_os.ipynb` drives the same modules.
 

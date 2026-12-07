@@ -11,10 +11,13 @@
 #SBATCH --output=slurm/note_transformer/%j.out
 #SBATCH --error=slurm/note_transformer/%j.err
 
-# Note-level survival transformer for overall survival (death_met:death): prepare the
-# per-note inputs, then run search / train / held-out test. Single job, not an array.
+# Note-level survival transformer: prepare the per-note inputs, then run search / train /
+# held-out test. Single job, not an array. Endpoint defaults to overall survival
+# (death_met:death); see launch_note_transformer_{lungmets,vte}.sh for other endpoints.
 #
 # Environment variables:
+#   SCHEME       endpoint scheme (default death_met; e.g. vte)
+#   EVENT        endpoint event column, time is tt_<EVENT> (default death; e.g. brainM, vte)
 #   ANCHOR       treatment (default) or sequencing
 #   COHORT       text (default; the Cox text cohort and its exact 20% test split) or all
 #   TAG          run label under <scheme_results_dir>/note_transformer/<TAG>/ (default: default)
@@ -28,6 +31,8 @@
 #   N_EPOCHS     optional num_epochs override (smoke runs)
 #   CONDA_ENV_PREFIX defaults to the GPU env clinical_notes_gpu (built from environment.yml)
 #   PROJECT_ROOT, PYTHON_BIN, CTEP_DATA_PATH as in array_full_cohort_run.sh
+SCHEME=${SCHEME:-death_met}
+EVENT=${EVENT:-death}
 ANCHOR=${ANCHOR:-treatment}
 COHORT=${COHORT:-text}
 TAG=${TAG:-default}
@@ -100,9 +105,9 @@ fi
 # in inputs_all/ and is never picked up by the runner's default lookup.
 INPUTS_DIR=$("$PYTHON_BIN" -c "
 from pipelines.note_transformer.prepare_os_inputs import default_inputs_dir
-print(default_inputs_dir('$ANCHOR', '$COHORT', ${MAX_PATIENTS:-None}))
+print(default_inputs_dir('$ANCHOR', '$COHORT', ${MAX_PATIENTS:-None}, '$SCHEME', '$EVENT'))
 ")
-echo "Anchor=$ANCHOR cohort=$COHORT tag=$TAG stage=$STAGE device=$DEVICE trials=$NUM_TRIALS threads=$THREADS"
+echo "Endpoint=$SCHEME:$EVENT anchor=$ANCHOR cohort=$COHORT tag=$TAG stage=$STAGE device=$DEVICE trials=$NUM_TRIALS threads=$THREADS"
 echo "Inputs: $INPUTS_DIR  max_patients=${MAX_PATIENTS:-all}  n_epochs=${N_EPOCHS:-config}"
 
 PREPARE_FLAGS=()
@@ -125,11 +130,11 @@ if [[ -n "${CHECKPOINT:-}" ]]; then
 fi
 
 "$PYTHON_BIN" -m pipelines.note_transformer.prepare_os_inputs \
-  --anchor "$ANCHOR" --cohort "$COHORT" --inputs-dir "$INPUTS_DIR" \
+  --scheme "$SCHEME" --event "$EVENT" --anchor "$ANCHOR" --cohort "$COHORT" --inputs-dir "$INPUTS_DIR" \
   ${PREPARE_FLAGS[@]+"${PREPARE_FLAGS[@]}"}
 
 "$PYTHON_BIN" -m pipelines.note_transformer.run_os_transformer \
-  --anchor "$ANCHOR" --inputs-dir "$INPUTS_DIR" --tag "$TAG" \
+  --scheme "$SCHEME" --event "$EVENT" --anchor "$ANCHOR" --inputs-dir "$INPUTS_DIR" --tag "$TAG" \
   --stage "$STAGE" --num-trials "$NUM_TRIALS" \
   --device "$DEVICE" --num-threads "$THREADS" \
   ${RUN_FLAGS[@]+"${RUN_FLAGS[@]}"}

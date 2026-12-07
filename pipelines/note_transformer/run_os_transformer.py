@@ -1,4 +1,7 @@
-"""Search / train / held-out test for the note-survival transformer (overall survival).
+"""Search / train / held-out test for the note-survival transformer.
+
+The endpoint defaults to overall survival (``--scheme death_met --event death``); pass e.g.
+``--scheme death_met --event brainM`` or ``--scheme vte --event vte`` for other endpoints.
 
 Stages
 ------
@@ -9,7 +12,8 @@ test    Evaluate one selected checkpoint on the held-out test patients, then com
 all     search -> test, passing the search result's checkpoint directly.
 
 Inputs come from ``pipelines.note_transformer.prepare_os_inputs``. Outputs go to
-``<death_met results dir>/note_transformer/<tag>/{search,single_run,test}/``.
+``<scheme results dir>/note_transformer/<tag>/{search,single_run,test}/`` for overall survival
+and ``<scheme results dir>/note_transformer_<event>/<tag>/...`` for any other event.
 
 Usage (from the repo root):
 
@@ -31,13 +35,14 @@ import polars as pl
 import torch
 
 from anchors import ANCHORS, DEFAULT_ANCHOR
-from schemes import full_cohort_event_dir, full_cohort_risk_dir, scheme_results_dir
+from schemes import SCHEMES, full_cohort_event_dir, full_cohort_risk_dir
 from pipelines.note_transformer.prepare_os_inputs import (
-    EVENT,
+    DEFAULT_EVENT,
+    DEFAULT_SCHEME,
     MANIFEST_NAME,
     SCHEMA_VERSION,
-    SCHEME,
     default_inputs_dir,
+    transformer_root,
 )
 from pipelines.note_transformer.note_survival_transformer.config import Config
 from pipelines.note_transformer.note_survival_transformer.dataset import load_data
@@ -118,8 +123,10 @@ def nondeterministic_ok(enabled: bool):
         original(prev_mode, warn_only=prev_warn)
 
 
-def run_dirs(anchor: str, tag: str) -> dict[str, str]:
-    root = os.path.join(scheme_results_dir(SCHEME, anchor), "note_transformer", tag)
+def run_dirs(
+    anchor: str, tag: str, scheme: str = DEFAULT_SCHEME, event: str = DEFAULT_EVENT
+) -> dict[str, str]:
+    root = os.path.join(transformer_root(anchor, scheme, event), tag)
     return {
         "root": root,
         "search": os.path.join(root, "search"),
@@ -128,7 +135,7 @@ def run_dirs(anchor: str, tag: str) -> dict[str, str]:
     }
 
 
-def load_inputs(inputs_dir: str, anchor: str):
+def load_inputs(inputs_dir: str, anchor: str, scheme: str = DEFAULT_SCHEME, event: str = DEFAULT_EVENT):
     """Validate the preparation manifest and load the package data."""
     manifest_path = os.path.join(inputs_dir, MANIFEST_NAME)
     if not os.path.exists(manifest_path):
@@ -144,6 +151,12 @@ def load_inputs(inputs_dir: str, anchor: str):
         raise ValueError(
             f"{inputs_dir}: prepared for anchor {prepared_anchor!r}, but --anchor is {anchor!r}. "
             "Use the matching --anchor or an input bundle prepared for the requested anchor."
+        )
+    prepared = (manifest["signature"].get("scheme", DEFAULT_SCHEME), manifest["signature"].get("event", DEFAULT_EVENT))
+    if prepared != (scheme, event):
+        raise ValueError(
+            f"{inputs_dir}: prepared for endpoint {prepared[0]}:{prepared[1]}, but the run requested "
+            f"{scheme}:{event}. Use the matching --scheme/--event or the matching --inputs-dir."
         )
     missing = [f for f in manifest["expected_files"] if not os.path.exists(os.path.join(inputs_dir, f))]
     if missing:
@@ -246,6 +259,8 @@ def stage_test(args, data, checkpoint: str, dirs, device: str, num_threads: int)
         args.anchor,
         os.path.join(out, "comparison.csv"),
         test_report=report,
+        scheme=args.scheme,
+        event=args.event,
     )
     compact = ["evaluation_scope", "landmark", "model", "n_patients", "n_events", "n_comparable_pairs",
                "c_index", "c_index_reason"]
@@ -404,6 +419,8 @@ def build_comparison(
     risk_dir: str | None = None,
     cox_test_dir: str | None = None,
     test_report: dict | None = None,
+    scheme: str = DEFAULT_SCHEME,
+    event: str = DEFAULT_EVENT,
 ) -> pl.DataFrame:
     """Compare the transformer to the Cox OOF scores on identical within-fold patient pairs.
 
@@ -413,8 +430,8 @@ def build_comparison(
     C-indices are averaged weighted by admissible pairs. This is descriptive: the transformer and
     Cox models were trained on different partitions.
     """
-    risk_dir = risk_dir or full_cohort_risk_dir(SCHEME, EVENT, anchor)
-    cox_test_dir = cox_test_dir or full_cohort_event_dir(SCHEME, EVENT, anchor)
+    risk_dir = risk_dir or full_cohort_risk_dir(scheme, event, anchor)
+    cox_test_dir = cox_test_dir or full_cohort_event_dir(scheme, event, anchor)
     # Header-only predictions are valid when no test patient survives any landmark.
     preds = pl.read_csv(test_predictions_csv, schema_overrides={
         "patient_id": pl.String, "landmark": pl.Float64, "log_risk_event": pl.Float64,
@@ -495,6 +512,8 @@ def _parse_landmarks(value: str) -> list[float]:
 
 def _parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--scheme", default=DEFAULT_SCHEME, choices=sorted(SCHEMES))
+    p.add_argument("--event", default=DEFAULT_EVENT, help="event column; time column is tt_<event>")
     p.add_argument("--anchor", default=DEFAULT_ANCHOR, choices=sorted(ANCHORS))
     p.add_argument("--stage", default="all", choices=["search", "train", "test", "all"])
     p.add_argument("--config", default=DEFAULT_CONFIG)
@@ -526,12 +545,15 @@ def main(argv=None) -> int:
     args = _parse_args(argv)
     device = resolve_device(args.device)
     threads = resolve_threads(args.num_threads)
-    dirs = run_dirs(args.anchor, args.tag)
-    inputs_dir = os.path.abspath(args.inputs_dir or default_inputs_dir(args.anchor, "text", None))
-    print(f"[run] stage={args.stage} anchor={args.anchor} device={device} threads={threads}")
+    dirs = run_dirs(args.anchor, args.tag, args.scheme, args.event)
+    inputs_dir = os.path.abspath(
+        args.inputs_dir or default_inputs_dir(args.anchor, "text", None, args.scheme, args.event)
+    )
+    print(f"[run] endpoint={args.scheme}:{args.event} stage={args.stage} anchor={args.anchor} "
+          f"device={device} threads={threads}")
     print(f"[run] inputs={inputs_dir}\n[run] outputs={dirs['root']}")
     t0 = time.time()
-    data, manifest = load_inputs(inputs_dir, args.anchor)
+    data, manifest = load_inputs(inputs_dir, args.anchor, args.scheme, args.event)
     print(f"[run] split_check={manifest['split_check']}; patients={manifest['counts']['patients']:,}")
 
     checkpoint = None

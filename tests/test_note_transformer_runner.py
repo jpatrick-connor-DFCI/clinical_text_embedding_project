@@ -382,8 +382,8 @@ def test_pick_checkpoint_neither_one_both_and_explicit(dirs, tmp_path):
 @pytest.fixture
 def fake_pipeline(monkeypatch, dirs, tmp_path):
     calls = {}
-    monkeypatch.setattr(runner, "run_dirs", lambda anchor, tag: dirs)
-    monkeypatch.setattr(runner, "load_inputs", lambda d, anchor: (
+    monkeypatch.setattr(runner, "run_dirs", lambda anchor, tag, *a, **k: dirs)
+    monkeypatch.setattr(runner, "load_inputs", lambda d, anchor, *a, **k: (
         object(), {"signature": {"anchor": anchor}, "split_check": "x", "counts": {"patients": 1}}
     ))
 
@@ -445,7 +445,7 @@ def test_anchor_mismatch_fails_before_data_loading_or_output_changes(
         os.makedirs(path)
         with open(os.path.join(path, "sentinel"), "w") as handle:
             handle.write("existing results")
-    monkeypatch.setattr(runner, "run_dirs", lambda anchor, tag: outputs)
+    monkeypatch.setattr(runner, "run_dirs", lambda anchor, tag, *a, **k: outputs)
     monkeypatch.setattr(runner, "load_data", lambda *a, **k: pytest.fail("loaded mismatched inputs"))
     with pytest.raises(ValueError, match="prepared for anchor"):
         runner.main(["--stage", stage, "--anchor", requested_anchor, "--inputs-dir", str(inputs),
