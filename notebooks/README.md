@@ -104,6 +104,14 @@ Outputs go to `SEMANTIC_SEARCH_PATH` (`DATA_PATH/semantic_search/`), not to `FIG
 [`semantic_search/README.md`](../semantic_search/README.md) for the space/window grid, the method
 notes, and the exploratory caveats.
 
+## 6_debugging — read-only diagnostics for failed runs
+
+Not a pipeline stage. These notebooks only read existing inputs, outputs and logs.
+
+| # | Notebook | Tier | Notes |
+|---|---|---|---|
+| 01 | [`6_debugging/01_brain_met_full_cohort_raw_data.ipynb`](6_debugging/01_brain_met_full_cohort_raw_data.ipynb) | cluster CPU | Debugs the `death_met:brainM` full-cohort (pooled-note Cox) run. Covers the array-task log block and traceback, the skipped-events report, `full_cohort/brainM/` outputs, the raw `clinical_to_brain_met.csv` table and how `brainM` is built from it, `brainM`/`tt_brainM` in the prediction df against the other met sites, the run's cohort filters step by step, and split, CV-fold and AUC eval-time coverage. An optional single-fold Coxnet fit shows the warnings the grid hides. Compares counts with the other `death_met` endpoints. |
+
 ## Splitting feature comparisons between Slurm and a notebook
 
 `slurm/launch_feature_comp.sh` already sizes the six modalities in two classes: `big`

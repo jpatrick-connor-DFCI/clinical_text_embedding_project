@@ -387,7 +387,7 @@ def fake_pipeline(monkeypatch, dirs, tmp_path):
         object(), {"signature": {"anchor": anchor}, "split_check": "x", "counts": {"patients": 1}}
     ))
 
-    def fake_search(data, config, space, n, seed, out, resume=False):
+    def fake_search(data, config, space, n, seed, out, resume=False, num_workers=1):
         path = touch(os.path.join(out, "best_model.pt"))
         calls["search_out"] = out
         return {"checkpoint_path": path, "selected_trial": 0, "validation_score": 0.6}

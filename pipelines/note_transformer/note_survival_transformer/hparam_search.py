@@ -1,8 +1,10 @@
 """Seeded random search with fixed splits, fingerprints and validation-only ranking."""
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 import math
+import multiprocessing
 from pathlib import Path
 import time
 
@@ -79,8 +81,19 @@ def sample_plan(base_config, space, num_trials, search_seed):
     return configs, rejected
 
 
-def run_search(data, base_config, space, num_trials, search_seed, output_dir, resume=False):
-    """Never evaluates the test split. Interrupted trials resume at epoch boundaries."""
+def run_search(data, base_config, space, num_trials, search_seed, output_dir, resume=False, num_workers=1):
+    """Never evaluates the test split. Interrupted trials resume at epoch boundaries.
+
+    ``num_workers > 1`` trains that many pending trials at once in spawned worker processes
+    sharing one GPU. Each worker rebuilds the data with ``data.loader`` (a picklable callable,
+    e.g. a ``functools.partial`` of ``load_data``; the embeddings are memory-mapped, so the large
+    array is shared through the page cache) and must reproduce ``data.fingerprint``. Each trial
+    keeps its own seed, config and directory, so results, ranking and resume match a sequential
+    search. torch CPU threads per worker are capped at ``base_config.num_threads // num_workers``.
+    Spawn, not fork: forking after torch has started its thread pools (or CUDA) is unsafe.
+    """
+    if num_workers < 1:
+        raise ValueError("num_workers must be positive")
     base_config.validate()
     configs, rejected = sample_plan(base_config, space, num_trials, search_seed)
     fingerprint = digest({"data": data.fingerprint, "base_config": base_config.to_dict(),
@@ -105,43 +118,42 @@ def run_search(data, base_config, space, num_trials, search_seed, output_dir, re
                  "base_config": base_config.to_dict(), "search_space": space,
                  "trial_configs": [c.to_dict() for c in configs],
                  "rejected_configurations": rejected}, manifest_path)
-    records = []
-    successful = []
+    records = {}
+    pending = []
     for trial_id, config in enumerate(configs):
         trial_dir = output / "trials" / f"trial_{trial_id:04d}"
         trial_dir.mkdir(parents=True, exist_ok=True)
         record_path = trial_dir / "trial_result.json"
         record = json.loads(record_path.read_text()) if record_path.exists() else None
         if record is not None and record["status"] == "success":
-            checkpoint = load_checkpoint(record["checkpoint_path"])
-            if checkpoint["data_fingerprint"] != data.fingerprint or checkpoint["run_fingerprint"] != record["run_fingerprint"]:
-                raise ValueError("Successful trial checkpoint provenance mismatch")
-            expected = config.to_dict()
-            expected["input_dim"] = data.input_dim
-            expected["static_dim"] = StaticTransform.fit(data.patients, data.split_ids("train")).output_dim
-            if checkpoint["config"] != expected or record["config"] != expected:
-                raise ValueError("Successful trial configuration differs from its saved plan")
-            if record["validation_score"] != checkpoint["best_validation_score"]:
-                raise ValueError("Successful trial validation score differs from its checkpoint")
+            _verify_reused_trial(data, config, record)
             print(f"Reusing successful trial {trial_id}", flush=True)
+            records[trial_id] = record
         else:
-            record = {"trial_id": trial_id, "status": "running", "config": config.to_dict(),
-                      "validation_score": None, "checkpoint_path": "", "runtime_seconds": 0., "error": ""}
-            atomic_json(record, record_path)
-            _write_results(records + [record], output, base_config.landmarks)
-            started = time.monotonic()
-            try:
-                result = fit(data, config, trial_dir, resume=(trial_dir / "run_manifest.json").exists())
-                record.update(result)
-                record["config"] = result["config"]
-            except Exception as error:
-                record.update(status="failed", error=f"{type(error).__name__}: {error}",
-                              runtime_seconds=time.monotonic() - started)
-            atomic_json(record, record_path)
-        records.append(record)
-        if record["status"] == "success":
-            successful.append(record)
-        _write_results(records, output, base_config.landmarks)
+            pending.append((trial_id, config))
+
+    def finish(record):
+        records[record["trial_id"]] = record
+        _write_results([records[k] for k in sorted(records)], output, base_config.landmarks)
+
+    workers = min(num_workers, len(pending))
+    loader = getattr(data, "loader", None)
+    if workers > 1 and loader is None:
+        print("[warn] data has no .loader for worker processes; running trials sequentially", flush=True)
+        workers = 1
+    if workers <= 1:
+        for trial_id, config in pending:
+            finish(_run_trial(data, config, trial_id, output, None, None))
+    else:
+        thread_cap = max(1, base_config.num_threads // workers)
+        print(f"Running {len(pending)} trials, {workers} at a time ({thread_cap} CPU threads each)", flush=True)
+        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=_init_worker, initargs=(loader, data.fingerprint)) as pool:
+            futures = [pool.submit(_worker_trial, config, trial_id, str(output), thread_cap)
+                       for trial_id, config in pending]
+            for future in as_completed(futures):
+                finish(future.result())
+    successful = [records[k] for k in sorted(records) if records[k]["status"] == "success"]
     if not successful:
         raise RuntimeError("All search trials failed; inspect hparam_search_results.csv and trial_result.json")
     # Stable tie-break: earliest trial. Only the validation metric enters ranking.
@@ -156,6 +168,56 @@ def run_search(data, base_config, space, num_trials, search_seed, output_dir, re
                "test_evaluated": False}
     atomic_json(summary, output / "search_summary.json")
     return summary
+
+
+_WORKER_DATA = None  # set once per spawned worker by _init_worker
+
+
+def _init_worker(loader, fingerprint):
+    global _WORKER_DATA
+    _WORKER_DATA = loader()
+    if _WORKER_DATA.fingerprint != fingerprint:
+        raise RuntimeError("Worker data fingerprint differs from the parent's; inputs changed during the search")
+
+
+def _verify_reused_trial(data, config, record):
+    checkpoint = load_checkpoint(record["checkpoint_path"])
+    if checkpoint["data_fingerprint"] != data.fingerprint or checkpoint["run_fingerprint"] != record["run_fingerprint"]:
+        raise ValueError("Successful trial checkpoint provenance mismatch")
+    expected = config.to_dict()
+    expected["input_dim"] = data.input_dim
+    expected["static_dim"] = StaticTransform.fit(data.patients, data.split_ids("train")).output_dim
+    if checkpoint["config"] != expected or record["config"] != expected:
+        raise ValueError("Successful trial configuration differs from its saved plan")
+    if record["validation_score"] != checkpoint["best_validation_score"]:
+        raise ValueError("Successful trial validation score differs from its checkpoint")
+
+
+def _run_trial(data, config, trial_id, output, thread_cap, log_tag):
+    """Fit one trial (resuming its own directory if partly done); failures become records."""
+    trial_dir = Path(output) / "trials" / f"trial_{trial_id:04d}"
+    record_path = trial_dir / "trial_result.json"
+    record = {"trial_id": trial_id, "status": "running", "config": config.to_dict(),
+              "validation_score": None, "checkpoint_path": "", "runtime_seconds": 0., "error": ""}
+    atomic_json(record, record_path)
+    started = time.monotonic()
+    try:
+        result = fit(data, config, trial_dir, resume=(trial_dir / "run_manifest.json").exists(),
+                     thread_cap=thread_cap, log_tag=log_tag)
+        record.update(result)
+        record["config"] = result["config"]
+    except Exception as error:
+        record.update(status="failed", error=f"{type(error).__name__}: {error}",
+                      runtime_seconds=time.monotonic() - started)
+    atomic_json(record, record_path)
+    return record
+
+
+def _worker_trial(config, trial_id, output, thread_cap):
+    print(f"Starting trial {trial_id}", flush=True)
+    record = _run_trial(_WORKER_DATA, config, trial_id, output, thread_cap, trial_id)
+    print(f"Finished trial {trial_id}: {record['status']}, validation C-index {record['validation_score']}", flush=True)
+    return record
 
 
 def _write_results(records, output, landmarks):

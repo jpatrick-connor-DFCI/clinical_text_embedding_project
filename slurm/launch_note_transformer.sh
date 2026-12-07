@@ -33,6 +33,7 @@ ANCHOR="${ANCHOR:-treatment}"
 COHORT="${COHORT:-text}"
 TAG="${TAG:-default}"
 NUM_TRIALS="${NUM_TRIALS:-20}"
+PARALLEL_TRIALS="${PARALLEL_TRIALS:-4}"
 STAGE="${STAGE:-all}"
 DEVICE="${DEVICE:-cuda}"
 PARTITION="${PARTITION-gpu-l40s}"
@@ -62,7 +63,7 @@ fi
 
 echo "Endpoint:        $SCHEME:$EVENT   job: $JOB_NAME"
 echo "Anchor / cohort: $ANCHOR / $COHORT   tag: $TAG   stage: $STAGE"
-echo "Trials:          $NUM_TRIALS   device: $DEVICE   max_patients: ${MAX_PATIENTS:-all}   n_epochs: ${N_EPOCHS:-config}"
+echo "Trials:          $NUM_TRIALS ($PARALLEL_TRIALS at a time)   device: $DEVICE   max_patients: ${MAX_PATIENTS:-all}   n_epochs: ${N_EPOCHS:-config}"
 echo "Resources:       ${CPUS_PER_TASK} CPUs, ${MEMORY}, ${TIME_LIMIT}${GPU_GRES:+, gres=$GPU_GRES}, partition=${PARTITION:-default}, qos=${QOS:-$CPU_QOS}"
 
 # #SBATCH --output/--error in the job script are relative to the submission directory;
@@ -76,5 +77,5 @@ sbatch \
     --time="$TIME_LIMIT" \
     --output="$PROJECT_ROOT/slurm/note_transformer/%j.out" \
     --error="$PROJECT_ROOT/slurm/note_transformer/%j.err" \
-    --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",SCHEME="$SCHEME",EVENT="$EVENT",ANCHOR="$ANCHOR",COHORT="$COHORT",TAG="$TAG",NUM_TRIALS="$NUM_TRIALS",STAGE="$STAGE",DEVICE="$DEVICE",CHECKPOINT="${CHECKPOINT:-}",OVERWRITE="${OVERWRITE:-0}",RESUME="${RESUME:-0}",MAX_PATIENTS="${MAX_PATIENTS:-}",N_EPOCHS="${N_EPOCHS:-}" \
+    --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",SCHEME="$SCHEME",EVENT="$EVENT",ANCHOR="$ANCHOR",COHORT="$COHORT",TAG="$TAG",NUM_TRIALS="$NUM_TRIALS",PARALLEL_TRIALS="$PARALLEL_TRIALS",STAGE="$STAGE",DEVICE="$DEVICE",CHECKPOINT="${CHECKPOINT:-}",OVERWRITE="${OVERWRITE:-0}",RESUME="${RESUME:-0}",MAX_PATIENTS="${MAX_PATIENTS:-}",N_EPOCHS="${N_EPOCHS:-}" \
     "$PROJECT_ROOT/slurm/note_transformer_job.sh"

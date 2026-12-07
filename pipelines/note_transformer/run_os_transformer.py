@@ -23,6 +23,7 @@ Usage (from the repo root):
 
 import argparse
 import contextlib
+import functools
 import json
 import os
 import shutil
@@ -165,7 +166,8 @@ def load_inputs(inputs_dir: str, anchor: str, scheme: str = DEFAULT_SCHEME, even
     has_patients = os.path.exists(os.path.join(inputs_dir, "patients.csv"))
     if static != has_patients:
         raise ValueError(f"{inputs_dir}: manifest static={static} but patients.csv present={has_patients}")
-    data = load_data(
+    loader = functools.partial(
+        load_data,
         os.path.join(inputs_dir, "notes.npy"),
         os.path.join(inputs_dir, "notes.csv"),
         outcomes_path=os.path.join(inputs_dir, "outcomes.csv"),
@@ -173,6 +175,8 @@ def load_inputs(inputs_dir: str, anchor: str, scheme: str = DEFAULT_SCHEME, even
         patients_path=os.path.join(inputs_dir, "patients.csv") if static else None,
         embedding_model_id=manifest["embedding_model_id"],
     )
+    data = loader()
+    data.loader = loader  # lets parallel search workers rebuild the same data
     return data, manifest
 
 
@@ -208,7 +212,8 @@ def stage_search(args, data, config, dirs) -> str:
         space = json.load(handle)
     out = prepare_output_dir(dirs["search"], args.overwrite, args.resume)
     with nondeterministic_ok(args.allow_nondeterministic):
-        summary = run_search(data, config, space, args.num_trials, args.search_seed, out, resume=args.resume)
+        summary = run_search(data, config, space, args.num_trials, args.search_seed, out, resume=args.resume,
+                             num_workers=args.parallel_trials)
     print(
         f"[done] search: trial {summary['selected_trial']} selected, validation C-index "
         f"{summary['validation_score']:.4f}; checkpoint {summary['checkpoint_path']}"
@@ -519,6 +524,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--config", default=DEFAULT_CONFIG)
     p.add_argument("--search-space", default=DEFAULT_SEARCH_SPACE)
     p.add_argument("--num-trials", type=int, default=20)
+    p.add_argument("--parallel-trials", type=int, default=1,
+                   help="search trials trained at once in forked workers sharing the GPU (search stage)")
     p.add_argument("--search-seed", type=int, default=42)
     p.add_argument("--landmarks", type=_parse_landmarks, default=None,
                    help="comma-separated days; default: the config file's landmarks (0,90,180,365)")
@@ -538,6 +545,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
         p.error("--resume and --overwrite are mutually exclusive")
     if args.num_trials < 1:
         p.error("--num-trials must be at least 1")
+    if args.parallel_trials < 1:
+        p.error("--parallel-trials must be at least 1")
     return args
 
 

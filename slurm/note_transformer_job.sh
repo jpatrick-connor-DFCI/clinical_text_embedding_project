@@ -22,6 +22,9 @@
 #   COHORT       text (default; the Cox text cohort and its exact 20% test split) or all
 #   TAG          run label under <scheme_results_dir>/note_transformer/<TAG>/ (default: default)
 #   NUM_TRIALS   random-search trials (default 20 on GPU; use 5 on CPU)
+#   PARALLEL_TRIALS  search trials trained at once on the one GPU (default 4; 1 = sequential).
+#                One trial uses ~0.7 GB GPU memory and keeps one CPU core busy, so 4 fills
+#                the GPU far better than 1. CPU threads are split across the workers.
 #   STAGE        search | train | test | all (default all = search then test)
 #   DEVICE       cuda (default; fails if no GPU is visible) | auto | cpu
 #   CHECKPOINT   optional explicit checkpoint; only valid with STAGE=test
@@ -37,6 +40,7 @@ ANCHOR=${ANCHOR:-treatment}
 COHORT=${COHORT:-text}
 TAG=${TAG:-default}
 NUM_TRIALS=${NUM_TRIALS:-20}
+PARALLEL_TRIALS=${PARALLEL_TRIALS:-4}
 STAGE=${STAGE:-all}
 DEVICE=${DEVICE:-cuda}
 
@@ -63,6 +67,9 @@ set -euo pipefail
 
 export CTEP_DATA_PATH=${CTEP_DATA_PATH:-${DATA_PATH:-/data/gusev/USERS/jpconnor/data/clinical_text_embedding_project}}
 export PYTHONUNBUFFERED=1
+# Parallel search uses spawned worker processes (each reloads the memory-mapped inputs, ~1 min
+# at startup). The NVML-based check keeps the parent's torch.cuda.is_available() lightweight.
+export PYTORCH_NVML_BASED_CUDA_CHECK=1
 
 # Torch gets its thread count from --num-threads below; keep BLAS libraries from oversubscribing.
 THREADS=${SLURM_CPUS_PER_TASK:-8}
@@ -107,7 +114,7 @@ INPUTS_DIR=$("$PYTHON_BIN" -c "
 from pipelines.note_transformer.prepare_os_inputs import default_inputs_dir
 print(default_inputs_dir('$ANCHOR', '$COHORT', ${MAX_PATIENTS:-None}, '$SCHEME', '$EVENT'))
 ")
-echo "Endpoint=$SCHEME:$EVENT anchor=$ANCHOR cohort=$COHORT tag=$TAG stage=$STAGE device=$DEVICE trials=$NUM_TRIALS threads=$THREADS"
+echo "Endpoint=$SCHEME:$EVENT anchor=$ANCHOR cohort=$COHORT tag=$TAG stage=$STAGE device=$DEVICE trials=$NUM_TRIALS parallel=$PARALLEL_TRIALS threads=$THREADS"
 echo "Inputs: $INPUTS_DIR  max_patients=${MAX_PATIENTS:-all}  n_epochs=${N_EPOCHS:-config}"
 
 PREPARE_FLAGS=()
@@ -135,6 +142,6 @@ fi
 
 "$PYTHON_BIN" -m pipelines.note_transformer.run_os_transformer \
   --scheme "$SCHEME" --event "$EVENT" --anchor "$ANCHOR" --inputs-dir "$INPUTS_DIR" --tag "$TAG" \
-  --stage "$STAGE" --num-trials "$NUM_TRIALS" \
+  --stage "$STAGE" --num-trials "$NUM_TRIALS" --parallel-trials "$PARALLEL_TRIALS" \
   --device "$DEVICE" --num-threads "$THREADS" \
   ${RUN_FLAGS[@]+"${RUN_FLAGS[@]}"}

@@ -1,6 +1,7 @@
 """Statistical and integration tests; run with stdlib unittest, no test dependency."""
 
 from dataclasses import replace
+import functools
 import json
 from pathlib import Path
 import sys
@@ -420,6 +421,28 @@ class DataAndIntegrationTests(unittest.TestCase):
         self.assertTrue((self.root / "search" / "best_config.json").exists())
         with self.assertRaisesRegex(ValueError, "fingerprint"):
             run_search(self.data, cfg, space, 2, 20, self.root / "search", resume=True)
+
+    def test_parallel_search_matches_sequential(self):
+        cfg = small_config(num_epochs=2)
+        space = {"d_model": [8, 10], "n_heads": [2], "lr": [.005, .01]}
+        sequential = run_search(self.data, cfg, space, 3, 19, self.root / "seq")
+        self.data.loader = functools.partial(
+            load_data, self.data_dir / "notes.npy", self.data_dir / "notes.csv",
+            self.data_dir / "outcomes.csv", self.data_dir / "splits.csv", self.data_dir / "patients.csv",
+            embedding_model_id="synthetic-v1")
+        parallel = run_search(self.data, cfg, space, 3, 19, self.root / "par", num_workers=2)
+        seq = pd.read_csv(self.root / "seq" / "hparam_search_results.csv")
+        par = pd.read_csv(self.root / "par" / "hparam_search_results.csv")
+        self.assertEqual(par.trial_id.tolist(), [0, 1, 2])
+        self.assertEqual(par.status.tolist(), ["success"] * 3)
+        np.testing.assert_allclose(par.validation_score, seq.validation_score)
+        self.assertEqual(par.run_fingerprint.tolist(), seq.run_fingerprint.tolist())
+        self.assertEqual(parallel["selected_trial"], sequential["selected_trial"])
+        # Resume after a parallel search reuses every finished trial.
+        with patch("pipelines.note_transformer.note_survival_transformer.hparam_search.fit",
+                   side_effect=AssertionError("Successful trial rerun")):
+            again = run_search(self.data, cfg, space, 3, 19, self.root / "par", resume=True, num_workers=2)
+        self.assertEqual(again["selected_trial"], parallel["selected_trial"])
 
     def test_search_incomplete_trial_resume(self):
         cfg = small_config(num_epochs=2)

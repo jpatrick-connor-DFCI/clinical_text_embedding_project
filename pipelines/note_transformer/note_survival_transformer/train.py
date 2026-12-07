@@ -138,7 +138,7 @@ def train_epoch(model, data, sampler, static_transform, optimizer, config, epoch
     return total / count
 
 
-def fit(data, config, output_dir, resume=False, stop_after_epoch=None):
+def fit(data, config, output_dir, resume=False, stop_after_epoch=None, thread_cap=None, log_tag=None):
     """Fit using train/validation only. Test IDs are never evaluated here.
 
     stop_after_epoch is an integration/testing hook for an orderly interruption;
@@ -153,7 +153,10 @@ def fit(data, config, output_dir, resume=False, stop_after_epoch=None):
     config = replace(config, input_dim=data.input_dim, static_dim=static.output_dim).validate(True)
     if config.device.startswith("cuda") and not torch.cuda.is_available():
         raise ValueError("CUDA requested but unavailable")
-    seed_everything(config.seed, config.num_threads)
+    # thread_cap limits torch CPU threads when several fits share a job (parallel search
+    # trials) without changing config.num_threads, which is part of the run fingerprint.
+    threads = min(config.num_threads, thread_cap) if thread_cap else config.num_threads
+    seed_everything(config.seed, threads)
     sampler = RiskSetSampler(data.outcomes, data.split_ids("train"), config.landmarks,
                              config.risk_set_max_controls, config.use_ipw)
     if len(sampler.event_indices) == 0:
@@ -235,8 +238,10 @@ def fit(data, config, output_dir, resume=False, stop_after_epoch=None):
         atomic_torch(state, last_path)
         _atomic(output / "training_log.jsonl", lambda temporary: Path(temporary).write_text(
             "".join(json.dumps(json_safe(row), sort_keys=True) + "\n" for row in history)))
-        print(json.dumps({"epoch": epoch + 1, "train_loss": loss, "val_c_index": score,
-                          "best_val_c_index": best_score}), flush=True)
+        line = {"epoch": epoch + 1, "train_loss": loss, "val_c_index": score, "best_val_c_index": best_score}
+        if log_tag is not None:
+            line = {"trial": log_tag, **line}
+        print(json.dumps(line), flush=True)
         if completed:
             result = _result(state, best_path)
             atomic_json(result, output / "result.json")
