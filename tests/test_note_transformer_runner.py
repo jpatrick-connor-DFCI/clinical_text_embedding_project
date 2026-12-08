@@ -250,8 +250,8 @@ def test_no_cox_files_keeps_all_test_transformer_metric(tmp_path):
         all_test = pick(out, "transformer", lm, scope="all_test")
         assert all_test["c_index"] == pytest.approx(safe_c_index(t, s, e)[0])
         assert all_test["n_patients"] == 60
-    assert out.filter(pl.col("evaluation_scope") == "reported_cox_holdout")["c_index_reason"].to_list() == [
-        "missing_cox_file", "missing_cox_file"]
+    holdout = out.filter((pl.col("evaluation_scope") == "cox_holdout") & (pl.col("model") != "transformer"))
+    assert holdout["c_index_reason"].to_list() == ["missing_cox_file", "missing_cox_file"]
 
 
 def test_duplicate_cox_ids_make_the_comparator_invalid(tmp_path):
@@ -340,9 +340,9 @@ def test_all_test_and_reported_holdout_scopes_are_separate(tmp_path):
     assert pick(out, "transformer", 90.0, scope="all_test")["c_index_reason"] == "no_primary_events"
     weighted = out.filter(pl.col("model") == "transformer_weighted_by_eligible").row(0, named=True)
     assert weighted["c_index"] == 0.61
-    reported = out.filter(pl.col("evaluation_scope") == "reported_cox_holdout")
+    reported = out.filter((pl.col("evaluation_scope") == "cox_holdout") & (pl.col("model") != "transformer"))
     assert dict(zip(reported["model"], reported["c_index"])) == {"cox_text_test": 0.7, "cox_base_test": 0.65}
-    assert set(out["evaluation_scope"].unique()) == {"all_test", "within_cox_folds", "reported_cox_holdout"}
+    assert set(out["evaluation_scope"].unique()) == {"all_test", "within_cox_folds", "cox_holdout"}
     assert (tmp_path / "comparison.csv").exists()
 
 
@@ -486,3 +486,70 @@ def test_allow_nondeterministic_wraps_and_restores():
     torch.use_deterministic_algorithms(True)
     assert not torch.is_deterministic_algorithms_warn_only_enabled()
     torch.use_deterministic_algorithms(False)
+
+
+# --------------------------------------------------------------------------- aligned Cox hold-out
+
+
+def write_holdout_reference(cox_dir, trainval_ids, seed=5, eval_times=None):
+    """A Cox ``text_ipcw_reference.csv.gz`` test row (+ text_test.csv) in the format the Cox run writes."""
+    import gzip
+    import json as _json
+    rng = np.random.default_rng(seed)
+    times = rng.exponential(200, len(trainval_ids)) + 1
+    events = (rng.random(len(trainval_ids)) < 0.6).astype(int)
+    ref = pl.DataFrame({"eval_data": ["test"], "fold": [None], "reference_ids": [_json.dumps(trainval_ids)],
+                        "reference_events": [_json.dumps(events.tolist())],
+                        "reference_times": [_json.dumps(times.tolist())]})
+    os.makedirs(cox_dir, exist_ok=True)
+    with gzip.open(os.path.join(cox_dir, "text_ipcw_reference.csv.gz"), "wt") as handle:
+        handle.write(ref.write_csv())
+    cols = {"mean_c_index": [0.7], "mean_auc(t)": [0.72]}
+    if eval_times is not None:
+        cols["auc_eval_times"] = [_json.dumps(list(map(float, eval_times)))]
+    pl.DataFrame(cols).write_csv(os.path.join(cox_dir, "text_test.csv"))
+    pl.DataFrame({"mean_c_index": [0.65], "mean_auc(t)": [0.66]}).write_csv(os.path.join(cox_dir, "base_test.csv"))
+    return times, events
+
+
+def test_cox_holdout_scores_transformer_with_the_cox_metric_code(tmp_path):
+    from sksurv.metrics import concordance_index_censored, cumulative_dynamic_auc
+    preds = make_preds()  # test patients 1000..1059
+    trainval = list(range(2000, 2240))
+    t0 = preds.filter(pl.col("landmark") == 0.0)
+    eval_times = np.linspace(np.percentile(t0["time_from_landmark"], 10),
+                             np.percentile(t0["time_from_landmark"], 80), 50)
+    times, events = write_holdout_reference(str(tmp_path / "cox"), trainval, eval_times=eval_times)
+    (tmp_path / "risk").mkdir()
+    preds.write_csv(tmp_path / "p.csv")
+    cohort = [str(i) for i in trainval] + [str(1000 + i) for i in range(60)]
+    out = runner.build_comparison(str(tmp_path / "p.csv"), "treatment", risk_dir=str(tmp_path / "risk"),
+                                  cox_test_dir=str(tmp_path / "cox"), all_patient_ids=cohort)
+    row = pick(out, "transformer", 0.0, scope="cox_holdout")
+    ev = t0["event"].to_numpy().astype(bool)
+    tt = t0["time_from_landmark"].to_numpy()
+    risk = t0["log_risk_event"].to_numpy()
+    assert row["c_index"] == pytest.approx(concordance_index_censored(ev, tt, risk)[0])
+    y = lambda e, t: np.array(list(zip(e.astype(bool), t)), dtype=[("s", bool), ("t", float)])  # noqa: E731
+    expected_auc = cumulative_dynamic_auc(y(events, times), y(ev, tt), risk, eval_times)[1]
+    assert row["mean_auc_t"] == pytest.approx(expected_auc)
+    assert row["n_patients"] == 60 and row["c_index_reason"] is None
+    cox_text = pick(out, "cox_text_test", 0.0, scope="cox_holdout")
+    assert cox_text["c_index"] == 0.7 and cox_text["mean_auc_t"] == 0.72 and cox_text["n_patients"] == 60
+
+
+def test_cox_holdout_flags_a_test_set_that_is_not_the_cox_one(tmp_path):
+    preds = make_preds()
+    write_holdout_reference(str(tmp_path / "cox"), [1000, 1001] + list(range(2000, 2100)))  # overlaps test
+    (tmp_path / "risk").mkdir()
+    preds.write_csv(tmp_path / "p.csv")
+    out = runner.build_comparison(str(tmp_path / "p.csv"), "treatment", risk_dir=str(tmp_path / "risk"),
+                                  cox_test_dir=str(tmp_path / "cox"))
+    row = pick(out, "transformer", 0.0, scope="cox_holdout")
+    assert row["c_index"] is None and row["c_index_reason"] == "test_overlaps_cox_trainval"
+    assert pick(out, "cox_text_test", 0.0, scope="cox_holdout")["n_patients"] is None
+    write_holdout_reference(str(tmp_path / "cox"), list(range(2000, 2100)))
+    out = runner.build_comparison(str(tmp_path / "p.csv"), "treatment", risk_dir=str(tmp_path / "risk"),
+                                  cox_test_dir=str(tmp_path / "cox"),
+                                  all_patient_ids=[str(i) for i in range(2000, 2100)] + ["999"])
+    assert pick(out, "transformer", 0.0, scope="cox_holdout")["c_index_reason"] == "test_set_differs_from_cox_test"

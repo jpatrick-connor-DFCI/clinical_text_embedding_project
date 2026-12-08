@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import numpy as np
 import pandas as pd
 import torch
@@ -21,8 +22,63 @@ def file_digest(path):
     return h.hexdigest()
 
 
+# Local adaptation (clinical_text_embedding_project): a shared note store is loaded by every
+# endpoint and every parallel search worker, so its SHA-256 (and the finiteness of the
+# embeddings) is cached in a ``<file>.sha256.json`` sidecar keyed on (size, mtime_ns). A file
+# rewritten in place keeps a stale sidecar only if both size and mtime_ns are unchanged.
+DIGEST_SIDECAR_SUFFIX = ".sha256.json"
+
+
+def _stat_key(path):
+    st = os.stat(path)
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def read_digest_sidecar(path):
+    """The cached sidecar for ``path`` if it still matches the file's size and mtime, else None."""
+    try:
+        with open(path + DIGEST_SIDECAR_SUFFIX) as stream:
+            cached = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cached, dict) or cached.get("stat") != _stat_key(path) or "sha256" not in cached:
+        return None
+    return cached
+
+
+def write_digest_sidecar(path, sha256, finite_checked=False):
+    """Atomically record ``sha256`` (and a passed finiteness check) for ``path``."""
+    record = {"stat": _stat_key(path), "sha256": sha256, "finite_checked": bool(finite_checked)}
+    tmp = f"{path}{DIGEST_SIDECAR_SUFFIX}.tmp-{os.getpid()}"
+    with open(tmp, "w") as stream:
+        json.dump(record, stream)
+    os.replace(tmp, path + DIGEST_SIDECAR_SUFFIX)
+    return record
+
+
+def cached_file_digest(path, finite_checked=False):
+    """``file_digest`` with the sidecar cache; recomputes (and rewrites) a stale sidecar."""
+    cached = read_digest_sidecar(path)
+    if cached is not None:
+        return cached["sha256"]
+    before = _stat_key(path)
+    value = file_digest(path)
+    if _stat_key(path) == before:  # do not cache a digest of a file that changed mid-read
+        try:
+            write_digest_sidecar(path, value, finite_checked)
+        except OSError:
+            pass  # read-only location: still correct, just not cached
+    return value
+
+
 def _read_table(path, required):
-    frame = pd.read_csv(path, dtype={"patient_id": "string", "note_id": "string"})
+    if str(path).endswith(".parquet"):
+        frame = pd.read_parquet(path)
+        for name in ("patient_id", "note_id"):
+            if name in frame:
+                frame[name] = frame[name].astype("string")
+    else:
+        frame = pd.read_csv(path, dtype={"patient_id": "string", "note_id": "string"})
     missing = set(required) - set(frame.columns)
     if missing:
         raise ValueError(f"{path}: missing columns {sorted(missing)}")
@@ -154,7 +210,16 @@ class NoteData:
 
 def load_data(note_embeddings_path, note_metadata_path, outcomes_path=None,
               splits_path=None, patients_path=None, patient_ids_path=None,
-              embedding_model_id="unspecified"):
+              embedding_model_id="unspecified", notes_subset=False):
+    """Load and validate the five-file contract.
+
+    ``notes_subset=True`` (local adaptation) reads a shared note store: ``notes.npy`` and the note
+    metadata may cover more patients than this endpoint's outcomes. Notes are filtered to the
+    outcome patients, ``embedding_row`` must be unique and in range rather than a permutation of
+    every row, and the large files' digests are cached in sidecars (see ``cached_file_digest``).
+    """
+    if notes_subset and not outcomes_path:
+        raise ValueError("notes_subset requires outcomes_path (it defines the patient population)")
     paths = {"embeddings": note_embeddings_path, "notes": note_metadata_path}
     notes = _read_table(note_metadata_path, ["patient_id", "note_id", "days_from_index", "embedding_row"])
     if "embedding_model_id" in notes:
@@ -173,12 +238,27 @@ def load_data(note_embeddings_path, note_metadata_path, outcomes_path=None,
     embeddings = np.load(note_embeddings_path, mmap_mode="r", allow_pickle=False)
     if embeddings.dtype != np.float32 or embeddings.ndim != 2 or embeddings.shape[1] < 1:
         raise ValueError("notes.npy must be float32 [N_notes, D] with D > 0")
-    if len(notes) != embeddings.shape[0] or set(rows) != set(range(len(notes))):
+    if notes_subset:
+        if len(rows) and (rows.min() < 0 or rows.max() >= embeddings.shape[0]):
+            raise ValueError("embedding_row out of range for notes.npy")
+        if len(np.unique(rows)) != len(rows):
+            raise ValueError("embedding_row values must be unique")
+    elif len(notes) != embeddings.shape[0] or set(rows) != set(range(len(notes))):
         raise ValueError("embedding_row must be a permutation of all notes.npy rows")
     notes["embedding_row"] = rows.astype(np.int64)
-    for start in range(0, len(embeddings), 4096):
-        if not np.isfinite(embeddings[start:start + 4096]).all():
-            raise ValueError("Note embeddings must be finite")
+    cached = read_digest_sidecar(note_embeddings_path) if notes_subset else None
+    if cached is None or not cached.get("finite_checked"):
+        for start in range(0, len(embeddings), 4096):
+            if not np.isfinite(embeddings[start:start + 4096]).all():
+                raise ValueError("Note embeddings must be finite")
+        if notes_subset:
+            try:
+                if cached is None:
+                    cached_file_digest(note_embeddings_path, finite_checked=True)
+                else:
+                    write_digest_sidecar(note_embeddings_path, cached["sha256"], finite_checked=True)
+            except OSError:
+                pass  # read-only store: checks still ran, just not cached
     patients = _read_table(patients_path, ["patient_id"]) if patients_path else None
     if patients is not None:
         paths["patients"] = patients_path
@@ -187,7 +267,7 @@ def load_data(note_embeddings_path, note_metadata_path, outcomes_path=None,
         for column in patients.columns:
             if column != "patient_id":
                 _numeric(patients[column], column, True)
-    ids = set(notes["patient_id"])
+    ids = set() if notes_subset else set(notes["patient_id"])
     if patients is not None:
         ids.update(patients["patient_id"])
     if patient_ids_path:
@@ -212,6 +292,8 @@ def load_data(note_embeddings_path, note_metadata_path, outcomes_path=None,
         if ((outcomes["event"] + outcomes["death_event"]) > 1).any():
             raise ValueError("Primary and death cause indicators must be mutually exclusive")
         outcome_ids = set(outcomes["patient_id"])
+        if notes_subset:
+            notes = notes[notes["patient_id"].isin(outcome_ids)].reset_index(drop=True)
         if ids - outcome_ids:
             raise ValueError("Note/patient metadata contains patients absent from outcomes")
         ids = outcome_ids
@@ -230,7 +312,12 @@ def load_data(note_embeddings_path, note_metadata_path, outcomes_path=None,
             raise ValueError("Each split must contain at least one patient")
     if not ids:
         raise ValueError("No patients; use patients.csv or patient_ids_path for patients with no notes")
-    fingerprint = digest({"schema": 1, "files": {name: file_digest(path) for name, path in paths.items()},
-                          "embedding_model_id": embedding_model_id})
+    hasher = cached_file_digest if notes_subset else file_digest
+    record = {"schema": 1, "files": {name: (hasher(path) if name in ("embeddings", "notes") else file_digest(path))
+                                     for name, path in paths.items()},
+              "embedding_model_id": embedding_model_id}
+    if notes_subset:  # only added when set, so existing standalone-bundle fingerprints are unchanged
+        record["notes_subset"] = True
+    fingerprint = digest(record)
     return NoteData(embeddings, notes, ids, outcomes, splits, patients,
                     fingerprint, embedding_model_id)

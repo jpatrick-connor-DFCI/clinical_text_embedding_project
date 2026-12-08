@@ -9,7 +9,11 @@ repo's overall-survival endpoint (`death_met:death`).
 `note_survival_transformer/` and `docs/` are adapted from Intae Moon's private
 `note-survival-transformer` package. The package carries no license, so do not redistribute it outside
 the project. The vendored prediction API has a local adaptation to accept a runtime thread count
-during checkpoint restoration and final test evaluation. Its own README and the files in `docs/` describe the model, training
+during checkpoint restoration and final test evaluation. `dataset.load_data` has a second one,
+`notes_subset=True`, which reads a shared note store: notes are filtered to the outcome patients,
+`embedding_row` must be unique and in range instead of a full permutation, metadata may be
+parquet, and the store files' SHA-256 and finiteness check are cached in `<file>.sha256.json`
+sidecars keyed on size and mtime. Standalone bundles load and fingerprint exactly as before. Its own README and the files in `docs/` describe the model, training
 objective, data format and validation in detail. The package's tests live in
 `tests/test_note_survival_transformer.py`.
 
@@ -100,6 +104,42 @@ bash slurm/launch_note_transformer_vte.sh         # vte:vte (curated acute PE/DV
 
 Non-death endpoints write to `<scheme results>/note_transformer_<event>/` (inputs and `<TAG>/` runs), so they never
 collide with the overall-survival outputs under `note_transformer/`.
+
+### Full-cohort sweep (death/mets + every ICD-3 code)
+
+This runs in the same shape as the Cox full-cohort array (`launch_full_cohort.sh`). The endpoint manifest is
+`slurm/slurm_manifests/note_transformer_tasks.tsv`: death_met death plus 7 mets, and 473 ICD-3 codes, for 481 endpoints.
+It is derived from `full_cohort_tasks.tsv` by `python -m pipelines.note_transformer.full_cohort_plan manifest`.
+The derivation drops `death_met:vte`, and from the ICD-3 rows it drops `death`, `vte` and `IMO`
+(`--include-non-codes` keeps them). Treatment anchor, Cox text cohort and Cox test split.
+
+```bash
+bash slurm/launch_note_transformer_prepare.sh        # phase A, CPU: note store, then ~10-task prepare array
+DRY_RUN=1 bash slurm/launch_note_transformer_array.sh  # print bins and GPU-hour estimate
+bash slurm/launch_note_transformer_array.sh          # phase B, GPU array; re-run until nothing is left
+```
+
+- **Shared note store.** `--build-notes-store` writes the note vectors once per anchor to
+  `<results>/note_transformer_store/anchor_<anchor>/` (`notes.npy`, `notes.parquet`, `patients.parquet`,
+  `store_manifest.json`). It covers the union of the death_met and icd3_post text cohorts. Each endpoint's
+  `inputs_store/` bundle holds only outcomes, splits, patients and the manifest, and records the store's digests.
+  A rebuilt store makes those bundles refuse to load until they are re-prepared. Without the store,
+  481 copies of the ~21 GB note array would be needed.
+- **Multi-event prepare.** `--events a,b,c` prepares several endpoints of one scheme in one process. The
+  prediction df is loaded once. A failed event is reported, the rest continue, and the exit code is 1.
+- **Cost-balanced bins.** `full_cohort_plan bins` reads each bundle's train-event count and estimates GPU minutes.
+  Time per epoch tracks events: OS ~240 s/epoch, lung mets ~49 s/epoch. It then packs endpoints into array tasks
+  of at most 7 h, best-fit decreasing. An endpoint estimated above the cap (OS) gets its own task and finishes
+  over re-runs. Trials are 20 for death/mets and 10 for ICD-3 (`DEATH_MET_TRIALS`, `ICD3_TRIALS`). Recalibrate
+  the cost model with `PLAN_ARGS` once real timings are in the logs: each endpoint logs `[time] ... (estimated ...)`.
+- **GPU array.** Each task runs its endpoints in turn, with `PARALLEL_TRIALS=4` trials at once on its GPU,
+  `--resume` always on, at most `MAX_CONCURRENT=8` tasks at once. Outputs go to `<root>/full_cohort/`
+  (`TAG`). Endpoints with `test/test_metrics.json` are skipped. A deadline guard defers endpoints whose
+  estimate no longer fits the 8 h wall. Re-running the launcher picks up deferred, failed and timed-out work.
+- **Comparison with the pooled model.** `notebooks/pooled_vs_transformer.ipynb` (logic in `compare_pooled.py`)
+  collects every endpoint's `cox_holdout` rows (aligned 20% test set, Harrell C and mean AUC(t)) and
+  `within_cox_folds` rows. For the latter it bootstraps the transformer − pooled C-index difference on the same
+  patients. It summarizes both by endpoint group, ICD-10 chapter and landmark.
  The notebook
 `notebooks/2_models/07_note_transformer_os.ipynb` drives the same modules.
 
@@ -127,8 +167,16 @@ inputs/                 prepared bundle (inputs_all/, inputs_smoke<N>/ for other
   invalid-fold Cox scores are dropped for every model, and the exclusion counts are reported.
   This is a descriptive comparison, not one between models trained on identical partitions.
 - **`all_test`.** The transformer's own per-landmark metrics over every eligible test patient.
-- **`reported_cox_holdout`.** The Cox models' landmark-0 metrics from `text_test.csv` and `base_test.csv`.
-  Not comparable pair for pair with the other scopes.
+- **`cox_holdout`.** The aligned test-set comparison. The transformer trains as before (train+val = the
+  Cox 80%) and is tested on the Cox 20% hold-out (`split_check=matched_cox_ipcw_reference`). Its landmark-0
+  predictions are scored with the Cox metric code: Harrell's C (`concordance_index_censored`) and sksurv
+  `cumulative_dynamic_auc`, using the Cox train+val survival from `text_ipcw_reference.csv.gz` as the
+  censoring reference and the Cox `auc_eval_times`. These are set beside `mean_c_index` / `mean_auc(t)`
+  from `text_test.csv` and `base_test.csv`. The rows carry `n_patients` / `n_events` only when the test set
+  matches the Cox one. Otherwise `c_index_reason` says why (`missing_ipcw_reference`,
+  `test_overlaps_cox_trainval`, `test_set_differs_from_cox_test`). No per-patient Cox test scores exist,
+  so this scope has point estimates only and no paired CI. Runs tested before this scope existed need
+  `--stage test` re-run to get it.
 
 Missing or unreadable Cox files give null rows with `c_index_reason` set. They never fail the run.
 Landmarks with no eligible patients, no events or no comparable pairs likewise retain rows with null

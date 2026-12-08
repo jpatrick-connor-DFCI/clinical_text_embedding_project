@@ -4,6 +4,12 @@ Grouped by pipeline stage. Directories run in order (`1_data` → `2_models` →
 `4_figures`), and notebooks within a directory are numbered from `01`. Each notebook's header
 states what it runs after and what depends on it.
 
+## Cross-stage comparisons (top level)
+
+| Notebook | Tier | Notes |
+|---|---|---|
+| [`pooled_vs_transformer.ipynb`](pooled_vs_transformer.ipynb) | login node / small CPU Jupyter | Pooled Cox text model (`cox_text_oof`) vs the longitudinal note transformer across the full-cohort sweep (death, 7 mets, 473 ICD-3 codes, treatment anchor). Reads each run's `comparison.csv`: the aligned Cox 20% hold-out (transformer scored with the Cox Harrell C / AUC(t) code against the saved Cox test metrics) and the within-Cox-fold test pairs, to which it adds a paired fold-stratified bootstrap of the C-index difference for death/mets (optionally every ICD-3 code, with BH q-values), and summarizes by ICD-10 chapter and landmark. Trains nothing. Runs after `slurm/launch_note_transformer_array.sh` and `2_models/04`; writes CSVs to `results/note_transformer_comparison/<TAG>/`. |
+
 ## 1_data — cohort, embeddings, prediction datasets
 
 | # | Notebook | Tier | Notes |

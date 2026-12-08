@@ -43,6 +43,7 @@ from pipelines.note_transformer.prepare_os_inputs import (
     MANIFEST_NAME,
     SCHEMA_VERSION,
     default_inputs_dir,
+    store_identity,
     transformer_root,
 )
 from pipelines.note_transformer.note_survival_transformer.config import Config
@@ -73,6 +74,7 @@ COMPARISON_SCHEMA = {
     "excluded_invalid_fold": pl.Int64,
     "comparators_available": pl.String,
     "strata_definition": pl.String,
+    "mean_auc_t": pl.Float64,
 }
 COX_COMPARATORS = {"cox_text_oof": ("text", "text_risk_score"), "cox_base_oof": ("base", "base_risk_score")}
 
@@ -166,14 +168,30 @@ def load_inputs(inputs_dir: str, anchor: str, scheme: str = DEFAULT_SCHEME, even
     has_patients = os.path.exists(os.path.join(inputs_dir, "patients.csv"))
     if static != has_patients:
         raise ValueError(f"{inputs_dir}: manifest static={static} but patients.csv present={has_patients}")
+    store = manifest["signature"].get("notes_store")
+    if store is not None:
+        # Store-backed bundle: the note vectors/metadata are the shared store's, filtered to this
+        # endpoint's patients. A rebuilt store would silently change the inputs, so check identity.
+        current = store_identity(store["dir"])
+        if current != store:
+            raise ValueError(
+                f"{inputs_dir}: the note store changed since this bundle was prepared "
+                f"({store['dir']}); re-run prepare_os_inputs --notes-store ... --overwrite"
+            )
+        notes_npy = os.path.join(store["dir"], "notes.npy")
+        notes_meta = os.path.join(store["dir"], "notes.parquet")
+    else:
+        notes_npy = os.path.join(inputs_dir, "notes.npy")
+        notes_meta = os.path.join(inputs_dir, "notes.csv")
     loader = functools.partial(
         load_data,
-        os.path.join(inputs_dir, "notes.npy"),
-        os.path.join(inputs_dir, "notes.csv"),
+        notes_npy,
+        notes_meta,
         outcomes_path=os.path.join(inputs_dir, "outcomes.csv"),
         splits_path=os.path.join(inputs_dir, "splits.csv"),
         patients_path=os.path.join(inputs_dir, "patients.csv") if static else None,
         embedding_model_id=manifest["embedding_model_id"],
+        **({"notes_subset": True} if store is not None else {}),
     )
     data = loader()
     data.loader = loader  # lets parallel search workers rebuild the same data
@@ -266,9 +284,10 @@ def stage_test(args, data, checkpoint: str, dirs, device: str, num_threads: int)
         test_report=report,
         scheme=args.scheme,
         event=args.event,
+        all_patient_ids=getattr(data, "patient_ids", None),
     )
     compact = ["evaluation_scope", "landmark", "model", "n_patients", "n_events", "n_comparable_pairs",
-               "c_index", "c_index_reason"]
+               "c_index", "mean_auc_t", "c_index_reason"]
     with pl.Config(tbl_rows=-1, tbl_cols=-1, fmt_str_lengths=40, tbl_width_chars=200):
         print(comparison.select([c for c in compact if c in comparison.columns]))
     print(f"[note] full table with exclusion counts: {os.path.join(out, 'comparison.csv')}")
@@ -394,26 +413,160 @@ def _all_test_rows(preds: pl.DataFrame, test_report: dict | None) -> list[dict]:
     return rows
 
 
-def _reported_cox_rows(cox_test_dir: str) -> list[dict]:
+HOLDOUT_SCOPE = "cox_holdout"
+COX_HOLDOUT_FILES = {"cox_text_test": "text_test.csv", "cox_base_test": "base_test.csv"}
+
+
+def _cox_trainval_reference(cox_test_dir: str):
+    """``(ids, times, events)`` of the Cox train+val patients (the test-row IPCW reference), or None."""
+    path = os.path.join(cox_test_dir, "text_ipcw_reference.csv.gz")
+    if not os.path.exists(path):
+        return None
+    ref = pl.read_csv(path, infer_schema_length=0).filter(pl.col("eval_data") == "test")
+    if ref.height != 1:
+        raise ValueError(f"{path}: expected one eval_data=='test' row, found {ref.height}")
+    row = ref.row(0, named=True)
+    ids = [str(int(x)) for x in json.loads(row["reference_ids"])]
+    times = np.asarray(json.loads(row["reference_times"]), dtype=float)
+    events = np.asarray(json.loads(row["reference_events"]), dtype=int)
+    return ids, times, events
+
+
+def _surv_array(events, times):
+    out = np.empty(len(times), dtype=[("Status", bool), ("Survival_in_days", float)])
+    out["Status"] = np.asarray(events, dtype=bool)
+    out["Survival_in_days"] = np.asarray(times, dtype=float)
+    return out
+
+
+def _cox_eval_times(cox_test_dir: str, ref_times: np.ndarray) -> np.ndarray:
+    """The 50 AUC(t) times the Cox test evaluation used (saved, else rebuilt the same way)."""
+    path = os.path.join(cox_test_dir, "text_test.csv")
+    if os.path.exists(path):
+        df = pl.read_csv(path)
+        if "auc_eval_times" in df.columns and df["auc_eval_times"][0] is not None:
+            times = np.asarray(json.loads(df["auc_eval_times"][0]), dtype=float)
+            if times.size and np.isfinite(times).all():
+                return times
+    lower, upper = np.percentile(ref_times, [5, 95])  # run_grid_CoxPH_parallel time_evals=(5, 95)
+    return np.linspace(lower, upper, 50) if lower != upper else np.array([lower], dtype=float)
+
+
+def cox_holdout_rows(preds: pl.DataFrame, cox_test_dir: str, all_patient_ids=None) -> list[dict]:
+    """The transformer and the Cox models on the Cox 20% test set, scored the way the Cox run was.
+
+    The transformer is trained on the Cox train+val patients and tested on the Cox test patients
+    (``split_check=matched_cox_ipcw_reference``), the same partition as ``text_test.csv`` /
+    ``base_test.csv``. Its landmark-0 scores (notes up to the anchor, like the Cox features) get the
+    Cox test metrics: Harrell's C (``concordance_index_censored``, what ``CoxnetSurvivalAnalysis.score``
+    returns) and the survival-weighted mean cumulative/dynamic AUC(t) (``cumulative_dynamic_auc``) at
+    the Cox run's 50 evaluation times with the Cox train+val outcomes as the censoring reference.
+    The Cox rows are the values those runs saved; there are no per-patient Cox test predictions, so
+    no paired interval is possible here.
+    """
+    from sksurv.metrics import concordance_index_censored, cumulative_dynamic_auc
+
+    base = {"evaluation_scope": HOLDOUT_SCOPE, "landmark": 0.0}
     rows = []
-    for model, fname in (("cox_text_test", "text_test.csv"), ("cox_base_test", "base_test.csv")):
+    lm0 = preds.filter(pl.col("landmark") == 0.0)
+    ref = _cox_trainval_reference(cox_test_dir)
+    test_ids = set(lm0["patient_id"].to_list())
+    alignment = None
+    if ref is None:
+        alignment = "missing_ipcw_reference"
+    else:
+        ref_ids = set(ref[0])
+        if test_ids & ref_ids:
+            alignment = "test_overlaps_cox_trainval"
+        elif all_patient_ids is not None and test_ids != set(map(str, all_patient_ids)) - ref_ids:
+            alignment = "test_set_differs_from_cox_test"
+    n, n_ev = lm0.height, int(lm0["event"].sum()) if lm0.height else 0
+    t_row = {**base, "model": "transformer", "n_patients": n, "n_events": n_ev, "n_all_test": n}
+    if alignment not in (None, "missing_ipcw_reference"):
+        rows.append(_null_row(**t_row, c_index_reason=alignment))
+    elif n < 2 or n_ev == 0:
+        rows.append(_null_row(**t_row, c_index_reason="no_primary_events" if n >= 2 else "fewer_than_two_patients"))
+    else:
+        time = lm0["time_from_landmark"].to_numpy()
+        event = lm0["event"].to_numpy().astype(bool)
+        risk = lm0["log_risk_event"].to_numpy()
+        c = float(concordance_index_censored(event, time, risk)[0])
+        auc, reason = None, alignment
+        if ref is not None:
+            try:
+                eval_times = _cox_eval_times(cox_test_dir, ref[1])
+                _, mean_auc = cumulative_dynamic_auc(_surv_array(ref[2], ref[1]), _surv_array(event, time),
+                                                     risk, eval_times)
+                auc = float(mean_auc) if np.isfinite(mean_auc) else None
+            except ValueError as exc:  # e.g. evaluation times outside the test follow-up
+                reason = f"auc_unavailable: {exc}"[:200]
+        rows.append(_null_row(**t_row, c_index=c, mean_auc_t=auc, c_index_reason=reason))
+    for model, fname in COX_HOLDOUT_FILES.items():
         path = os.path.join(cox_test_dir, fname)
+        row = {**base, "model": model}
+        if alignment is None:  # same test patients as the transformer row
+            row.update(n_patients=n, n_events=n_ev, n_all_test=n)
         if not os.path.exists(path):
-            rows.append(_null_row(evaluation_scope="reported_cox_holdout", landmark=0.0, model=model,
-                                  c_index_reason="missing_cox_file"))
+            rows.append(_null_row(**row, c_index_reason="missing_cox_file"))
             continue
         try:
             df = pl.read_csv(path)
-            value = float(df["mean_c_index"][0])
-            reason = None if np.isfinite(value) else "nonfinite_reported_value"
-            value = value if np.isfinite(value) else None
+            values = {}
+            for col, key in (("mean_c_index", "c_index"), ("mean_auc(t)", "mean_auc_t")):
+                v = float(df[col][0]) if col in df.columns and df[col][0] is not None else float("nan")
+                values[key] = v if np.isfinite(v) else None
         except Exception:
-            rows.append(_null_row(evaluation_scope="reported_cox_holdout", landmark=0.0, model=model,
-                                  c_index_reason="invalid_cox_file"))
+            rows.append(_null_row(**row, c_index_reason="invalid_cox_file"))
             continue
-        rows.append(_null_row(evaluation_scope="reported_cox_holdout", landmark=0.0, model=model,
-                              c_index=value, c_index_reason=reason))
+        rows.append(_null_row(**row, **values,
+                              c_index_reason=None if values["c_index"] is not None else "nonfinite_reported_value"))
     return rows
+
+
+def load_cox_comparators(risk_dir: str) -> tuple[dict, dict]:
+    """``({model: (prefix, frame)}, {model: reason})`` for the Cox OOF risk-score files in ``risk_dir``."""
+    comparators, reasons = {}, {}
+    for model, (prefix, score_col) in COX_COMPARATORS.items():
+        frame, reason = _read_cox_scores(os.path.join(risk_dir, f"{prefix}_risk_scores.csv"), score_col, prefix)
+        if frame is not None:
+            comparators[model] = (prefix, frame)
+        else:
+            reasons[model] = reason
+    return comparators, reasons
+
+
+def retain_comparable(frame: pl.DataFrame, comparators: dict) -> tuple[pl.DataFrame, dict, str | None]:
+    """Join one landmark's predictions to the Cox scores and keep the patients every model can score.
+
+    Returns ``(frame, exclusion_counts, strata_col)``. The frame has ``<prefix>_score`` /
+    ``<prefix>_fold`` columns and, when a comparator exists, a ``_stratum`` column (joint Cox fold IDs).
+    """
+    available = [m for m in COX_COMPARATORS if m in comparators]
+    for model, (prefix, cox) in comparators.items():
+        frame = frame.join(cox, on="patient_id", how="left")
+    counts = {"excluded_missing_score": 0, "excluded_nonfinite_score": 0, "excluded_invalid_fold": 0}
+    score_cols = [f"{COX_COMPARATORS[m][0]}_score" for m in available]
+    fold_cols = [f"{COX_COMPARATORS[m][0]}_fold" for m in available]
+    checks = (
+        ("excluded_missing_score", [pl.col(c).is_not_null() for c in score_cols]),
+        ("excluded_nonfinite_score", [pl.col(c).is_finite() for c in score_cols]),
+        ("excluded_invalid_fold", [
+            pl.col(c).is_finite() & (pl.col(c) >= 0) & (pl.col(c) == pl.col(c).floor()) for c in fold_cols
+        ]),
+    )
+    for key, conds in checks:
+        if not conds:
+            continue
+        kept = frame.filter(pl.all_horizontal([c.fill_null(False) for c in conds]))
+        counts[key] = frame.height - kept.height
+        frame = kept
+    strata_col = None
+    if available:
+        frame = frame.with_columns(
+            pl.concat_str([pl.col(c).cast(pl.Int64).cast(pl.String) for c in fold_cols], separator="|").alias("_stratum")
+        )
+        strata_col = "_stratum"
+    return frame, counts, strata_col
 
 
 def build_comparison(
@@ -426,8 +579,17 @@ def build_comparison(
     test_report: dict | None = None,
     scheme: str = DEFAULT_SCHEME,
     event: str = DEFAULT_EVENT,
+    all_patient_ids=None,
 ) -> pl.DataFrame:
-    """Compare the transformer to the Cox OOF scores on identical within-fold patient pairs.
+    """Compare the transformer with the Cox text and base models.
+
+    Two Cox comparisons, kept in separate ``evaluation_scope`` rows:
+
+    * ``cox_holdout``: the like-for-like one. Same training patients (Cox train+val), same test
+      patients (Cox 20% test), same metric code (see ``cox_holdout_rows``), landmark 0 only.
+      ``all_patient_ids`` (the bundle's cohort) lets it confirm the test set is exactly the Cox one.
+    * ``within_cox_folds``: the transformer against the Cox OOF scores on identical within-fold
+      patient pairs, at every landmark, described below.
 
     Cox ``*_risk_scores.csv`` are out-of-fold with independently fitted folds, so raw scores are
     never ranked across folds. Patients are stratified by their available Cox fold IDs and only
@@ -442,13 +604,7 @@ def build_comparison(
         "patient_id": pl.String, "landmark": pl.Float64, "log_risk_event": pl.Float64,
         "time_from_landmark": pl.Float64, "event": pl.Int64,
     })
-    comparators, reasons = {}, {}
-    for model, (prefix, score_col) in COX_COMPARATORS.items():
-        frame, reason = _read_cox_scores(os.path.join(risk_dir, f"{prefix}_risk_scores.csv"), score_col, prefix)
-        if frame is not None:
-            comparators[model] = (prefix, frame)
-        else:
-            reasons[model] = reason
+    comparators, reasons = load_cox_comparators(risk_dir)
     available = [m for m in COX_COMPARATORS if m in comparators]
     strata_def = "|".join(f"{COX_COMPARATORS[m][0]}_fold" for m in available) or None
 
@@ -461,30 +617,7 @@ def build_comparison(
             "patient_id", "log_risk_event", "time_from_landmark", "event"
         )
         n_all = frame.height
-        for model, (prefix, cox) in comparators.items():
-            frame = frame.join(cox, on="patient_id", how="left")
-        counts = {"excluded_missing_score": 0, "excluded_nonfinite_score": 0, "excluded_invalid_fold": 0}
-        score_cols = [f"{COX_COMPARATORS[m][0]}_score" for m in available]
-        fold_cols = [f"{COX_COMPARATORS[m][0]}_fold" for m in available]
-        checks = (
-            ("excluded_missing_score", [pl.col(c).is_not_null() for c in score_cols]),
-            ("excluded_nonfinite_score", [pl.col(c).is_finite() for c in score_cols]),
-            ("excluded_invalid_fold", [
-                pl.col(c).is_finite() & (pl.col(c) >= 0) & (pl.col(c) == pl.col(c).floor()) for c in fold_cols
-            ]),
-        )
-        for key, conds in checks:
-            if not conds:
-                continue
-            kept = frame.filter(pl.all_horizontal([c.fill_null(False) for c in conds]))
-            counts[key] = frame.height - kept.height
-            frame = kept
-        strata_col = None
-        if available:
-            frame = frame.with_columns(
-                pl.concat_str([pl.col(c).cast(pl.Int64).cast(pl.String) for c in fold_cols], separator="|").alias("_stratum")
-            )
-            strata_col = "_stratum"
+        frame, counts, strata_col = retain_comparable(frame, comparators)
         base_audit = dict(
             evaluation_scope="within_cox_folds", landmark=float(landmark), n_all_test=n_all,
             comparators_available=",".join(available) or None, strata_definition=strata_def, **counts,
@@ -500,7 +633,7 @@ def build_comparison(
             rows.append(_null_row(model=model, **stats, **base_audit))
         for model, reason in reasons.items():
             rows.append(_null_row(model=model, c_index_reason=reason, **base_audit))
-    rows += _reported_cox_rows(cox_test_dir)
+    rows += cox_holdout_rows(preds, cox_test_dir, all_patient_ids)
     out = pl.from_dicts(rows, schema=COMPARISON_SCHEMA)
     if out_csv:
         out.write_csv(out_csv)
