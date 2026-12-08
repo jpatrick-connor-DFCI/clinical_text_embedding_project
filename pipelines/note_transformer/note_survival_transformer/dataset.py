@@ -185,26 +185,153 @@ class NoteData:
         vectors = np.array(self.embeddings[rows[start:end]], dtype=np.float32, copy=True)
         return vectors, kept_days
 
+    # ---- local adaptation: fast batch assembly ------------------------------------------------
+    # The original assembled every batch from the memory-mapped notes.npy on the CPU and rebuilt
+    # the static covariates from the full patients table per call. ``static_rows`` caches the
+    # (per-patient, deterministic) static transform once; ``enable_note_cache`` copies the note
+    # vectors this endpoint can ever use onto the training device, so a batch is one gather.
+    # Both give the same tensors as the original path (float16 storage, if chosen, rounds the
+    # note vectors to half precision; float32 storage is exact).
+
+    def _positions(self, patient_ids):
+        if getattr(self, "_position_index", None) is None:
+            self._position_index = pd.Index(self.patient_ids)
+        return self._position_index.get_indexer(list(patient_ids))
+
+    def static_rows(self, static_transform, patient_ids):
+        if not static_transform.output_dim:
+            return None
+        key = json.dumps(static_transform.to_dict(), sort_keys=True)
+        cache = getattr(self, "_static_cache", None)
+        if cache is None or cache[0] != key:
+            rows = static_transform.transform(self.patients, self.patient_ids)
+            cache = (key, np.stack([rows[p] for p in self.patient_ids]))
+            self._static_cache = cache
+        positions = self._positions(patient_ids)
+        if (positions < 0).any():  # not in this population: original per-call path
+            rows = static_transform.transform(self.patients, list(patient_ids))
+            return np.stack([rows[p] for p in patient_ids])
+        return cache[1][positions]
+
+    def enable_note_cache(self, device, landmarks, max_notes_cap, dtype=torch.float16, max_bytes=None):
+        """Copy every note any (landmark, max_notes <= cap) history can use onto ``device``.
+
+        Per patient that is the rows from ``max(0, end(first landmark) - cap)`` to
+        ``end(last landmark)``. Returns a summary dict, or None (with the reason in
+        ``self.note_cache_skipped``) when it would exceed ``max_bytes``; the memory-mapped path
+        is then used unchanged. float16 storage falls back to float32 if any vector overflows.
+        """
+        landmarks = tuple(sorted(float(x) for x in landmarks))
+        key = (str(device), landmarks, int(max_notes_cap), str(dtype))
+        current = getattr(self, "_note_cache", None)
+        if current is not None and current["key"] == key:
+            return current["summary"]
+        self._note_cache = None
+        n_patients, n_landmarks = len(self.patient_ids), len(landmarks)
+        lo = np.zeros(n_patients, dtype=np.int64)
+        ends = np.zeros((n_landmarks, n_patients), dtype=np.int64)
+        lengths = np.zeros(n_patients, dtype=np.int64)
+        empty = (np.empty(0), np.empty(0, dtype=np.int64))
+        for i, patient in enumerate(self.patient_ids):
+            days, _ = self._histories.get(patient, empty)
+            e = np.searchsorted(days, landmarks, side="right")
+            lo[i] = max(0, int(e[0]) - int(max_notes_cap))
+            ends[:, i] = e - lo[i]
+            lengths[i] = int(e[-1]) - lo[i]
+        offsets = np.concatenate([[0], np.cumsum(lengths)[:-1]]).astype(np.int64)
+        total = int(lengths.sum())
+        rows = np.empty(total, dtype=np.int64)
+        note_days = np.empty(total, dtype=np.float64)
+        for i, patient in enumerate(self.patient_ids):
+            if lengths[i]:
+                days, source = self._histories[patient]
+                rows[offsets[i]:offsets[i] + lengths[i]] = source[lo[i]:lo[i] + lengths[i]]
+                note_days[offsets[i]:offsets[i] + lengths[i]] = days[lo[i]:lo[i] + lengths[i]]
+        itemsize = torch.empty((), dtype=dtype).element_size()
+        need = (total + 1) * self.input_dim * itemsize
+        if max_bytes is not None and need > max_bytes:
+            self.note_cache_skipped = f"needs {need / 2**30:.1f} GiB > budget {max_bytes / 2**30:.1f} GiB"
+            return None
+        # Row 0 of the device table is a zero vector for padding; note k lives at k + 1.
+        table = torch.zeros(total + 1, self.input_dim, dtype=dtype, device=device)
+        chunk = 1 << 17
+        for a in range(0, total, chunk):
+            part = rows[a:a + chunk]
+            order = np.argsort(part, kind="stable")
+            block = np.empty((len(part), self.input_dim), dtype=np.float32)
+            block[order] = self.embeddings[part[order]]  # sorted reads from the memory map
+            tensor = torch.from_numpy(block)
+            if dtype != torch.float32:
+                cast = tensor.to(dtype)
+                if not torch.isfinite(cast).all():  # half-precision overflow: keep exact values
+                    del table
+                    return self.enable_note_cache(device, landmarks, max_notes_cap, torch.float32, max_bytes)
+                tensor = cast
+            table[a + 1:a + 1 + len(part)] = tensor.to(device)
+        summary = {"device": str(device), "notes": total, "dtype": str(dtype).replace("torch.", ""),
+                   "gib": need / 2**30, "landmarks": list(landmarks), "max_notes_cap": int(max_notes_cap)}
+        self._note_cache = {"key": key, "summary": summary, "table": table, "lo": lo, "ends": ends,
+                            "offsets": offsets, "days": torch.as_tensor(np.concatenate([[0.], note_days]),
+                                                                        device=device),
+                            "landmarks": np.asarray(landmarks), "cap": int(max_notes_cap),
+                            "device": torch.device(device)}
+        self.note_cache_skipped = None
+        return summary
+
+    def disable_note_cache(self):
+        self._note_cache = None
+
+    def _cached_notes(self, patient_ids, landmarks, max_notes, device):
+        """Fast path of ``batch``; None when the cache cannot serve this request."""
+        cache = getattr(self, "_note_cache", None)
+        if cache is None or max_notes > cache["cap"] or torch.device(device) != cache["device"]:
+            return None
+        positions = self._positions(patient_ids)
+        if (positions < 0).any():
+            return None
+        k = np.searchsorted(cache["landmarks"], landmarks)
+        k = np.minimum(k, len(cache["landmarks"]) - 1)
+        if not np.array_equal(cache["landmarks"][k], landmarks):
+            return None
+        end = cache["ends"][k, positions]
+        start = np.maximum(0, end - max_notes)
+        counts = end - start
+        length = max(1, int(counts.max()) if len(counts) else 0)
+        steps = np.arange(length)
+        mask = steps[None, :] < counts[:, None]
+        index = np.where(mask, cache["offsets"][positions][:, None] + start[:, None] + steps[None, :] + 1, 0)
+        index_t = torch.as_tensor(index, device=device)
+        x = cache["table"][index_t].to(torch.float32)
+        days = cache["days"][index_t]  # padding row 0 holds day 0, matching the original zeros
+        return x, days, torch.as_tensor(mask, device=device), counts.tolist()
+
     def batch(self, patient_ids, landmark, config, static_transform, device="cpu"):
-        histories = [self.history(p, landmark, config.max_notes) for p in patient_ids]
-        length = max(1, max((len(days) for _, days in histories), default=0))
-        x = np.zeros((len(patient_ids), length, self.input_dim), dtype=np.float32)
-        # float64 raw timestamps avoid collapsing fractional cutoff boundaries.
-        days = np.zeros((len(patient_ids), length), dtype=np.float64)
-        mask = np.zeros((len(patient_ids), length), dtype=bool)
-        counts = []
-        for row, (vectors, timestamps) in enumerate(histories):
-            n = len(timestamps)
-            x[row, :n] = vectors
-            days[row, :n] = timestamps
-            mask[row, :n] = True
-            counts.append(n)
-        static = static_transform.transform(self.patients, patient_ids)
-        static_array = np.stack([static[p] for p in patient_ids]) if static_transform.output_dim else None
-        return {"x_notes": torch.as_tensor(x, device=device),
-                "days": torch.as_tensor(days, device=device),
-                "landmark": torch.full((len(patient_ids),), float(landmark), dtype=torch.float64, device=device),
-                "attention_mask": torch.as_tensor(mask, device=device),
+        """``landmark`` is a scalar or one landmark per patient (local adaptation)."""
+        patient_ids = list(patient_ids)
+        per_row = np.broadcast_to(np.asarray(landmark, dtype=np.float64), (len(patient_ids),)).copy()
+        cached = self._cached_notes(patient_ids, per_row, config.max_notes, device)
+        if cached is not None:
+            x_t, days_t, mask_t, counts = cached
+        else:
+            histories = [self.history(p, lm, config.max_notes) for p, lm in zip(patient_ids, per_row)]
+            length = max(1, max((len(days) for _, days in histories), default=0))
+            x = np.zeros((len(patient_ids), length, self.input_dim), dtype=np.float32)
+            # float64 raw timestamps avoid collapsing fractional cutoff boundaries.
+            days = np.zeros((len(patient_ids), length), dtype=np.float64)
+            mask = np.zeros((len(patient_ids), length), dtype=bool)
+            counts = []
+            for row, (vectors, timestamps) in enumerate(histories):
+                n = len(timestamps)
+                x[row, :n] = vectors
+                days[row, :n] = timestamps
+                mask[row, :n] = True
+                counts.append(n)
+            x_t, days_t, mask_t = (torch.as_tensor(x, device=device), torch.as_tensor(days, device=device),
+                                   torch.as_tensor(mask, device=device))
+        static_array = self.static_rows(static_transform, patient_ids)
+        return {"x_notes": x_t, "days": days_t,
+                "landmark": torch.as_tensor(per_row, dtype=torch.float64, device=device),
+                "attention_mask": mask_t,
                 "static_covariates": torch.as_tensor(static_array, device=device) if static_array is not None else None}, counts
 
 

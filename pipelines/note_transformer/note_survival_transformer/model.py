@@ -2,7 +2,6 @@
 
 import torch
 from torch import nn
-from torch.nn.utils.rnn import pad_sequence
 
 from .config import Config
 
@@ -56,29 +55,59 @@ class NoteSurvivalTransformer(nn.Module):
         lm = torch.as_tensor(landmark, dtype=days.dtype, device=days.device)
         if lm.ndim == 0:
             lm = lm.expand(b)
-        if lm.shape != (b,) or not torch.isfinite(lm).all():
+        if lm.shape != (b,):
             raise ValueError("landmark must be a finite scalar or [B]")
-        if not torch.isfinite(days[attention_mask]).all():
-            raise ValueError("Valid note timestamps must be finite")
+        if self.static_encoder is not None:
+            if static_covariates is None or static_covariates.shape != (b, cfg.static_dim):
+                raise ValueError("static_covariates must be [B,static_dim]")
+        elif static_covariates is not None:
+            raise ValueError("This model was configured without static covariates")
+        # Vectorized history selection (local adaptation; same result as the original per-row
+        # loop): keep valid notes at or before the landmark, check chronology, keep the most
+        # recent max_notes, left-align and zero-pad. Every input check is gathered into ONE
+        # host sync instead of ~3 per row.
         valid = attention_mask & (days <= lm[:, None])
-        vectors, timestamps, counts = [], [], []
-        for row in range(b):
-            positions = torch.nonzero(valid[row], as_tuple=False).flatten()
-            selected_days = days[row, positions]
-            if selected_days.numel() > 1 and (selected_days[1:] < selected_days[:-1]).any():
-                raise ValueError("Valid pre-landmark notes must be chronologically sorted")
-            positions = positions[-cfg.max_notes:]
-            selected = x_notes[row, positions]
-            if not torch.isfinite(selected).all():
-                raise ValueError("Pre-landmark note embeddings must be finite")
-            vectors.append(selected)
-            timestamps.append(days[row, positions])
-            counts.append(positions.numel())
-        x = pad_sequence(vectors, batch_first=True)
-        note_days = pad_sequence(timestamps, batch_first=True)
-        counts = torch.tensor(counts, device=x.device, dtype=torch.long)
-        n = x.shape[1]
-        mask = torch.arange(n, device=x.device)[None, :] < counts[:, None]
+        counts_all = valid.sum(dim=1)
+        arange = torch.arange(length, device=x_notes.device)
+        if length:
+            # Valid positions first, in their original order (keys are unique, so any sort is exact).
+            order = torch.where(valid, arange[None, :], arange[None, :] + length).argsort(dim=1)
+            ordered_days = days.gather(1, order)
+            ordered_valid = arange[None, :] < counts_all[:, None]
+            unsorted = ((ordered_days[:, 1:] < ordered_days[:, :-1]) & ordered_valid[:, 1:]).any()
+        else:
+            order = torch.zeros(b, 0, dtype=torch.long, device=x_notes.device)
+            unsorted = torch.zeros((), dtype=torch.bool, device=x_notes.device)
+        counts = counts_all.clamp(max=cfg.max_notes)
+        start = counts_all - counts
+        selected = valid & ((valid.cumsum(dim=1) - 1) >= start[:, None])  # original layout
+        no = torch.zeros((), dtype=torch.bool, device=x_notes.device)
+        checks = [  # (flag, message) in the original order of the checks
+            (~torch.isfinite(lm).all(), "landmark must be a finite scalar or [B]"),
+            (torch.where(attention_mask, ~torch.isfinite(days), False).any(),
+             "Valid note timestamps must be finite"),
+            (unsorted, "Valid pre-landmark notes must be chronologically sorted"),
+            (torch.where(selected[:, :, None], ~torch.isfinite(x_notes), False).any() if length else no,
+             "Pre-landmark note embeddings must be finite"),
+            (~torch.isfinite(static_covariates).all() if self.static_encoder is not None else no,
+             "static_covariates must be finite after imputation"),
+        ]
+        n_max = counts.max()
+        state = torch.stack([flag.to(torch.long) for flag, _ in checks] + [n_max]).tolist()  # the one sync
+        for raised, (_, message) in zip(state, checks):
+            if raised:
+                raise ValueError(message)
+        n = int(state[-1])
+        steps = torch.arange(n, device=x_notes.device)
+        mask = steps[None, :] < counts[:, None]
+        if n:
+            source = order.gather(1, (start[:, None] + steps[None, :]).clamp(max=length - 1))
+            x = x_notes.gather(1, source[:, :, None].expand(-1, -1, x_notes.shape[2]))
+            x = torch.where(mask[:, :, None], x, x.new_zeros(()))
+            note_days = torch.where(mask, days.gather(1, source), days.new_zeros(()))
+        else:
+            x = x_notes.new_zeros(b, 0, x_notes.shape[2])
+            note_days = days.new_zeros(b, 0)
         lm_feature = torch.tanh(lm / cfg.landmark_scale_days)
         relative = torch.tanh((note_days - lm[:, None]) / cfg.time_scale_days)
         abs_features = torch.stack([relative, lm_feature[:, None].expand(-1, n)], dim=-1)
@@ -101,11 +130,5 @@ class NoteSurvivalTransformer(nn.Module):
         h = self.encoder(encoded_input, mask=causal, src_key_padding_mask=~valid_tokens)
         pooled = h[torch.arange(b, device=x.device), counts]  # prefix index 0 if no notes
         if self.static_encoder is not None:
-            if static_covariates is None or static_covariates.shape != (b, cfg.static_dim):
-                raise ValueError("static_covariates must be [B,static_dim]")
-            if not torch.isfinite(static_covariates).all():
-                raise ValueError("static_covariates must be finite after imputation")
             pooled = self.static_fusion(torch.cat([pooled, self.static_encoder(static_covariates)], dim=-1))
-        elif static_covariates is not None:
-            raise ValueError("This model was configured without static covariates")
         return self.risk_head(pooled).squeeze(-1)

@@ -25,7 +25,7 @@
   "use_ipw": false,
   "max_grad_norm": 1.0,
   "scheduler": "cosine",
-  "eval_batch_size": 32,
+  "eval_batch_size": 512,
   "seed": 42,
   "device": "cpu",
   "num_threads": 1

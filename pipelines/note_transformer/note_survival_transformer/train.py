@@ -16,7 +16,7 @@ import torch
 from .config import Config
 from .dataset import StaticTransform, digest, load_data
 from .evaluate import evaluate_model
-from .losses import sampled_cox_loss
+from .losses import grouped_sampled_cox_loss
 from .model import NoteSurvivalTransformer
 from .risk_sets import RiskSetSampler
 
@@ -99,16 +99,29 @@ def _restore_rng(state):
         torch.cuda.set_rng_state_all(state["cuda"])
 
 
-def train_epoch(model, data, sampler, static_transform, optimizer, config, epoch):
-    """One optimizer step per batch_size groups; backprop one group at a time.
+NOTE_CACHE_CAP = 128  # largest max_notes in the search space; one cache serves every trial
 
-    This computes the exact mean of the groups' sampled losses without holding
-    every group's dense inputs or autograd graph simultaneously in memory.
-    A singleton risk set has zero loss and is included in the group mean.
+
+def _sync(device):
+    if str(device).startswith("cuda"):
+        torch.cuda.synchronize()
+
+
+def train_epoch(model, data, sampler, static_transform, optimizer, config, epoch, timings=None):
+    """One optimizer step per batch_size groups.
+
+    Local adaptation: the step's groups go through the model as ONE batch (rows carry their own
+    landmarks) and their losses come from one grouped logsumexp. The step loss is the mean of the
+    groups' sampled losses, exactly as the original's per-group backward of loss / len(chunk), so
+    the gradient is the same up to floating-point summation order. Finiteness is checked once per
+    step (losses and gradient norm together) instead of twice per group, before the optimizer
+    step, so a nonfinite loss still never updates the weights. A singleton risk set has zero loss
+    and is included in the group mean. ``timings`` (dict) collects batch/compute seconds when
+    profiling.
     """
     model.train()
     groups = iter(sampler.epoch_groups(config.seed + 1009 * (epoch + 1)))
-    total, count = 0., 0
+    step_losses = []
     while True:
         chunk = []
         for _ in range(config.batch_size):
@@ -118,24 +131,71 @@ def train_epoch(model, data, sampler, static_transform, optimizer, config, epoch
             chunk.append(group)
         if not chunk:
             break
+        tick = time.perf_counter() if timings is not None else None
+        ids = [p for group in chunk for p in group.member_ids]
+        landmarks = np.concatenate([np.full(len(g.member_ids), g.landmark) for g in chunk])
+        batch, _ = data.batch(ids, landmarks, config, static_transform, config.device)
+        if timings is not None:
+            _sync(config.device)
+            now = time.perf_counter()
+            timings["batch_s"] = timings.get("batch_s", 0.) + now - tick
+            tick = now
         optimizer.zero_grad(set_to_none=True)
-        for group in chunk:
-            batch, _ = data.batch(group.member_ids, group.landmark, config, static_transform, config.device)
-            scores = model(**batch)
-            loss = sampled_cox_loss(scores, group.weights)
-            if not torch.isfinite(loss):
-                raise RuntimeError("Nonfinite sampled Cox loss")
-            (loss / len(chunk)).backward()
-            total += float(loss.detach())
-            count += 1
+        scores = model(**batch)
+        losses = grouped_sampled_cox_loss(scores, [len(g.member_ids) for g in chunk],
+                                          np.concatenate([g.weights for g in chunk]))
+        losses.mean().backward()
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(),
                                              config.max_grad_norm or float("inf"))
-        if not torch.isfinite(norm):
+        loss_ok, norm_ok = torch.stack([torch.isfinite(losses).all(), torch.isfinite(norm)]).tolist()
+        if not loss_ok:
+            raise RuntimeError("Nonfinite sampled Cox loss")
+        if not norm_ok:
             raise RuntimeError("Nonfinite gradient norm")
         optimizer.step()
-    if not count:
+        step_losses.append(losses.detach())
+        if timings is not None:
+            _sync(config.device)
+            timings["compute_s"] = timings.get("compute_s", 0.) + time.perf_counter() - tick
+    if not step_losses:
         raise ValueError("No eligible primary events for training")
-    return total / count
+    all_losses = torch.cat(step_losses).double()
+    return float(all_losses.sum()) / all_losses.numel()
+
+
+def note_cache_budget(device):
+    """Bytes one process may use for its note cache: NT_NOTE_CACHE_GB, else an equal share
+    (NT_GPU_SHARERS processes, set by the parallel search) of 80% of the GPU, less 1.5 GiB."""
+    if os.environ.get("NT_NOTE_CACHE_GB"):
+        return float(os.environ["NT_NOTE_CACHE_GB"]) * 2**30
+    total = torch.cuda.get_device_properties(torch.device(device)).total_memory
+    sharers = max(1, int(os.environ.get("NT_GPU_SHARERS", "1")))
+    return max(0., 0.8 * total / sharers - 1.5 * 2**30)
+
+
+def maybe_enable_note_cache(data, config):
+    """NT_NOTE_CACHE=auto (default: CUDA only) | 1 (any device) | 0 (never);
+    NT_NOTE_CACHE_DTYPE=float16 (default, half the memory) | float32 (exact)."""
+    mode = os.environ.get("NT_NOTE_CACHE", "auto")
+    if mode == "0" or not hasattr(data, "enable_note_cache"):
+        return None
+    cuda = config.device.startswith("cuda")
+    if mode == "auto" and not cuda:
+        return None
+    if config.max_notes > NOTE_CACHE_CAP:
+        print(f"[note-cache] off: max_notes {config.max_notes} > cap {NOTE_CACHE_CAP}", flush=True)
+        return None
+    started = time.perf_counter()
+    dtype = {"float16": torch.float16, "float32": torch.float32}[os.environ.get("NT_NOTE_CACHE_DTYPE", "float16")]
+    summary = data.enable_note_cache(config.device, config.landmarks, NOTE_CACHE_CAP, dtype=dtype,
+                                     max_bytes=note_cache_budget(config.device) if cuda else None)
+    if summary is None:
+        print(f"[note-cache] off: {data.note_cache_skipped}", flush=True)
+    elif summary.get("built_s") is None:
+        summary["built_s"] = round(time.perf_counter() - started, 1)
+        print(f"[note-cache] {summary['notes']:,} notes, {summary['gib']:.1f} GiB {summary['dtype']} "
+              f"on {summary['device']} in {summary['built_s']}s", flush=True)
+    return summary
 
 
 def fit(data, config, output_dir, resume=False, stop_after_epoch=None, thread_cap=None, log_tag=None):
@@ -181,6 +241,8 @@ def fit(data, config, output_dir, resume=False, stop_after_epoch=None, thread_ca
         raise ValueError("Cannot resume an output directory without a valid manifest")
     atomic_json(manifest, manifest_path)
     atomic_json(config.to_dict(), output / "config.json")
+    maybe_enable_note_cache(data, config)
+    profile = os.environ.get("NT_PROFILE") == "1"
     model = NoteSurvivalTransformer(config).to(config.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, config.num_epochs) if config.scheduler == "cosine" else None
@@ -210,8 +272,14 @@ def fit(data, config, output_dir, resume=False, stop_after_epoch=None, thread_ca
     base = {"schema_version": 1, "package": "note_survival_transformer", **manifest,
             "model_id": run_fingerprint[:16]}
     for epoch in range(start_epoch, config.num_epochs):
-        loss = train_epoch(model, data, sampler, static, optimizer, config, epoch)
+        timings = {} if profile else None
+        tick = time.perf_counter()
+        loss = train_epoch(model, data, sampler, static, optimizer, config, epoch, timings)
+        _sync(config.device)
+        train_s = time.perf_counter() - tick
+        tick = time.perf_counter()
         score, metrics, _ = evaluate_model(model, data, data.split_ids("val"), config, static)
+        val_s = time.perf_counter() - tick
         if not math.isfinite(score):
             raise ValueError("Validation has no computable C-index at any landmark; model selection is undefined")
         improved = score > best_score + config.min_delta
@@ -238,7 +306,10 @@ def fit(data, config, output_dir, resume=False, stop_after_epoch=None, thread_ca
         atomic_torch(state, last_path)
         _atomic(output / "training_log.jsonl", lambda temporary: Path(temporary).write_text(
             "".join(json.dumps(json_safe(row), sort_keys=True) + "\n" for row in history)))
-        line = {"epoch": epoch + 1, "train_loss": loss, "val_c_index": score, "best_val_c_index": best_score}
+        line = {"epoch": epoch + 1, "train_loss": loss, "val_c_index": score, "best_val_c_index": best_score,
+                "train_s": round(train_s, 1), "val_s": round(val_s, 1)}
+        if timings:
+            line.update({k: round(v, 1) for k, v in timings.items()})
         if log_tag is not None:
             line = {"trial": log_tag, **line}
         print(json.dumps(line), flush=True)

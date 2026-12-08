@@ -366,8 +366,12 @@ class DataAndIntegrationTests(unittest.TestCase):
         a = NoteSurvivalTransformer(cfg)
         b = NoteSurvivalTransformer(cfg)
         b.load_state_dict(a.state_dict())
-        optimizer_a = torch.optim.AdamW(a.parameters(), lr=cfg.lr, weight_decay=0.)
-        optimizer_b = torch.optim.AdamW(b.parameters(), lr=cfg.lr, weight_decay=0.)
+        # Plain SGD with lr=1 makes the parameter change equal the gradient. (Adam would rescale
+        # each entry by its own magnitude, turning float32 rounding noise in exactly-zero
+        # gradients, such as the attention key bias, into full-size steps.) The batched step
+        # (all groups in one forward) must give the per-group mean gradient.
+        optimizer_a = torch.optim.SGD(a.parameters(), lr=1.)
+        optimizer_b = torch.optim.SGD(b.parameters(), lr=1.)
         train_epoch(a, self.data, sampler, static, optimizer_a, cfg, 0)
         losses = []
         for group in sampler.epoch_groups(cfg.seed + 1009):

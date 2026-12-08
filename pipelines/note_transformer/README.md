@@ -13,7 +13,39 @@ during checkpoint restoration and final test evaluation. `dataset.load_data` has
 `notes_subset=True`, which reads a shared note store: notes are filtered to the outcome patients,
 `embedding_row` must be unique and in range instead of a full permutation, metadata may be
 parquet, and the store files' SHA-256 and finiteness check are cached in `<file>.sha256.json`
-sidecars keyed on size and mtime. Standalone bundles load and fingerprint exactly as before. Its own README and the files in `docs/` describe the model, training
+sidecars keyed on size and mtime. Standalone bundles load and fingerprint exactly as before.
+
+A third set of local adaptations (2026-12-08) speeds up GPU training without changing the
+objective. Tests are in `tests/test_note_transformer_speed.py`.
+
+- **Model forward:** history selection is vectorized and every input check costs one host sync
+  per forward. The original looped over rows and synced about 3 times per row.
+- **Training step:** all `batch_size` risk sets go through the model as one batch, and their losses
+  come from `losses.grouped_sampled_cox_loss`. The gradient equals the original per-group mean up
+  to float rounding. Finiteness is checked once per step, still before the optimizer step.
+- **Batches:**
+  - `NoteData.batch` accepts one landmark per row.
+  - It caches the static-covariate transform.
+  - Under CUDA, `NoteData.enable_note_cache` copies every note any history can use (landmarks
+    from the config, up to 128 notes) to the GPU, stored as float16, so a batch is one gather.
+- **Evaluation:** labels are looked up in one vectorized step, and `eval_batch_size` in
+  `configs/os_config.json` goes from 32 to 512.
+
+Environment switches:
+
+- `NT_NOTE_CACHE`: `auto` (the default) turns the cache on for CUDA only; `1` turns it on for any
+  device; `0` turns it off.
+- `NT_NOTE_CACHE_DTYPE`: `float16` (the default) or `float32` (exact).
+- `NT_NOTE_CACHE_GB`: the per-process cache budget. By default each of the `NT_GPU_SHARERS`
+  parallel trials gets an equal share of 80% of the GPU, less 1.5 GiB. Over budget, the cache is
+  skipped and the memory-mapped path is used.
+- `NT_PROFILE=1`: adds `batch_s` and `compute_s` to each epoch line, next to the `train_s` and
+  `val_s` that are always printed.
+
+The `eval_batch_size` change alters the search fingerprint, so a search started before these
+changes refuses to resume. Restart it in a new directory.
+
+Its own README and the files in `docs/` describe the model, training
 objective, data format and validation in detail. The package's tests live in
 `tests/test_note_survival_transformer.py`.
 

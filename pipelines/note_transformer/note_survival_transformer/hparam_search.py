@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
+import os
 import math
 import multiprocessing
 from pathlib import Path
@@ -147,6 +148,8 @@ def run_search(data, base_config, space, num_trials, search_seed, output_dir, re
     else:
         thread_cap = max(1, base_config.num_threads // workers)
         print(f"Running {len(pending)} trials, {workers} at a time ({thread_cap} CPU threads each)", flush=True)
+        # Spawned workers inherit this; each sizes its GPU note cache to a 1/workers share.
+        os.environ["NT_GPU_SHARERS"] = str(workers)
         with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
                                  initializer=_init_worker, initargs=(loader, data.fingerprint)) as pool:
             futures = [pool.submit(_worker_trial, config, trial_id, str(output), thread_cap)

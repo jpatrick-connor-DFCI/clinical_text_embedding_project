@@ -40,24 +40,29 @@ def predict_patients(model, data, patient_ids, landmarks, config, static_transfo
     rows = []
     if retrospective and data.outcomes is None:
         raise ValueError("Retrospective prediction requires outcomes")
+    ids_all = sorted(patient_ids)
+    if retrospective:  # one vectorized lookup instead of per-patient .loc calls (local adaptation)
+        labels = data.outcomes.reindex(ids_all)
+        times = labels["time"].to_numpy(dtype=float)
+        events = labels["event"].to_numpy()
+        deaths = labels["death_event"].to_numpy()
     for landmark in sorted(landmarks):
-        ids = sorted(patient_ids)
-        if retrospective:
-            ids = [p for p in ids if float(data.outcomes.loc[p, "time"]) > landmark]
+        keep = np.flatnonzero(times > landmark) if retrospective else np.arange(len(ids_all))
+        ids = [ids_all[i] for i in keep]
         for start in range(0, len(ids), config.eval_batch_size):
             patients = ids[start:start + config.eval_batch_size]
             batch, counts = data.batch(patients, landmark, config, static_transform, config.device)
             scores = model(**batch).cpu().numpy()
             if not np.isfinite(scores).all():
                 raise RuntimeError("Model produced nonfinite log-risk predictions")
-            for patient, score, count in zip(patients, scores, counts):
+            for offset, (patient, score, count) in enumerate(zip(patients, scores, counts)):
                 row = {"patient_id": patient, "landmark": float(landmark),
                        "log_risk_event": float(score), "n_notes_used": int(count), "model_id": model_id}
                 if retrospective:
-                    label = data.outcomes.loc[patient]
-                    row.update(time_from_index=float(label["time"]),
-                               time_from_landmark=float(label["time"] - landmark),
-                               event=int(label["event"]), death_event=int(label["death_event"]))
+                    i = keep[start + offset]
+                    row.update(time_from_index=float(times[i]),
+                               time_from_landmark=float(times[i] - landmark),
+                               event=int(events[i]), death_event=int(deaths[i]))
                 rows.append(row)
     columns = ["patient_id", "landmark", "log_risk_event", "n_notes_used", "model_id"]
     if retrospective:
