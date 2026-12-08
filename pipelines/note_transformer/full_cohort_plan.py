@@ -17,9 +17,14 @@ Cost model (minutes, per endpoint)::
     est_min  = rounds * epochs_per_trial * epoch_s * (parallel_trials / parallel_speedup) / 60
                + startup_min + test_min
 
-Defaults are calibrated on the two measured runs (lung mets: 3,613 events, ~2.3k in train, 49 s per
-epoch; overall survival 240 s per epoch) and on the ~3x throughput expected from 4 trials per GPU.
-Check them against the first array's logs and pass the measured values on the next ``bins`` call.
+Defaults are calibrated on the 2026-12-08 profiling run of icd3_post:Z85, with the sped-up trainer
+(batched steps, GPU note cache): 4 trials sharing one L40S, ~11-12 s per epoch per trial with
+~6.5k train events (estimated from its 2,037 landmark-0 test events), validation <1 s, and a
+~3.5 min note-cache build per worker. ``epoch_s`` is therefore the per-trial epoch time while
+``parallel_trials`` trials share the GPU, so ``parallel_speedup`` defaults to ``parallel_trials``
+(factor 1). Values are rounded up so bins err long; the deadline guard rescales by the worst
+observed actual/estimate ratio. Recalibrate from the ``[time]`` lines and pass the values on the
+next ``bins`` call.
 """
 
 import argparse
@@ -194,20 +199,23 @@ def _parse_args(argv=None) -> argparse.Namespace:
     b.add_argument("--death-met-trials", type=int, default=20)
     b.add_argument("--other-trials", type=int, default=10, help="trials for every non-death_met endpoint (ICD-3)")
     b.add_argument("--parallel-trials", type=int, default=4)
-    b.add_argument("--parallel-speedup", type=float, default=3.0,
-                   help="throughput of parallel_trials workers relative to one trial alone")
+    b.add_argument("--parallel-speedup", type=float, default=None,
+                   help="throughput of parallel_trials workers relative to one trial alone "
+                        "(default: parallel_trials, since epoch time is measured while sharing)")
     b.add_argument("--epochs-per-trial", type=float, default=22.0)
-    b.add_argument("--sec-per-train-event", type=float, default=0.021)
-    b.add_argument("--epoch-overhead-s", type=float, default=5.0)
-    b.add_argument("--startup-min", type=float, default=3.0)
-    b.add_argument("--test-min", type=float, default=3.0)
+    b.add_argument("--sec-per-train-event", type=float, default=0.002)
+    b.add_argument("--epoch-overhead-s", type=float, default=2.0)
+    b.add_argument("--startup-min", type=float, default=6.0, help="data load + GPU note-cache build")
+    b.add_argument("--test-min", type=float, default=2.0)
     b.add_argument("--cap-min", type=float, default=420.0, help="target load per 8 h task (minutes)")
     b.add_argument("--max-concurrent", type=int, default=8, help="only for the wall-time estimate")
     b.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
     if a.cmd == "manifest":
         a.schemes = [s.strip() for s in a.schemes.split(",") if s.strip()]
-    elif min(a.death_met_trials, a.other_trials, a.parallel_trials) < 1 or a.parallel_speedup <= 0:
+    elif a.parallel_speedup is None:
+        a.parallel_speedup = float(a.parallel_trials)
+    if a.cmd != "manifest" and (min(a.death_met_trials, a.other_trials, a.parallel_trials) < 1 or a.parallel_speedup <= 0):
         p.error("trials, --parallel-trials and --parallel-speedup must be positive")
     return a
 

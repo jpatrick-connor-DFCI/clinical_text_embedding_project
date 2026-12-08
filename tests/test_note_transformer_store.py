@@ -194,10 +194,12 @@ def test_pack_bins_respects_cap_and_isolates_oversize_items():
 
 def test_cost_model_matches_the_measured_runs():
     a = plan._parse_args(["bins"])
-    # lung mets: ~2.3k train events, 20 trials, measured ~2 h with 4 parallel trials
-    assert 90 < plan.estimate_minutes(2312, 20, a) < 180
-    # overall survival: 240 s/epoch -> ~11 h estimated with parallel trials
-    assert 8 * 60 < plan.estimate_minutes(11_200, 20, a) < 13 * 60
+    assert a.parallel_speedup == a.parallel_trials
+    # icd3_post:Z85 profiling run (sped-up trainer): ~6.5k train events, ~11.5 s per shared epoch;
+    # 10 trials = 3 rounds x 22 epochs plus startup and test -> roughly 20-35 min.
+    assert 20 < plan.estimate_minutes(6_500, 10, a) < 35
+    # the estimate grows with events and trials (overall survival, 20 trials: about an hour)
+    assert 45 < plan.estimate_minutes(11_200, 20, a) < 90
 
 
 def test_bins_command_writes_tasks_from_prepared_manifests(tmp_path, monkeypatch, capsys):
@@ -212,7 +214,8 @@ def test_bins_command_writes_tasks_from_prepared_manifests(tmp_path, monkeypatch
     manifest = tmp_path / "tasks.tsv"
     manifest.write_text("death_met\tdeath\nicd3_post\tC34\nicd3_post\tC50\nicd3_post\tUNPREPARED\n")
     out = tmp_path / "bins.tsv"
-    assert plan.main(["bins", "--manifest", str(manifest), "--out", str(out)]) == 0
+    # A 40-min cap puts death (~53 min) over it; the two small codes share a task.
+    assert plan.main(["bins", "--manifest", str(manifest), "--out", str(out), "--cap-min", "40"]) == 0
     rows = [line.split("\t") for line in out.read_text().splitlines()]
     assert {(r[1], r[2]) for r in rows} == set(events)
     trials = {r[2]: int(r[3]) for r in rows}

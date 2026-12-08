@@ -21,7 +21,7 @@
 #
 # Trials: DEATH_MET_TRIALS (default 20) for death/mets, ICD3_TRIALS (default 10) for ICD-3.
 # Cost-model overrides go to the planner through PLAN_ARGS, e.g. after the first array:
-#   PLAN_ARGS="--sec-per-train-event 0.018 --parallel-speedup 3.2" bash slurm/launch_note_transformer_array.sh
+#   PLAN_ARGS="--sec-per-train-event 0.0015 --startup-min 5" bash slurm/launch_note_transformer_array.sh
 # A fixed bins file can be reused with BINS=/path REUSE_BINS=1.
 
 set -euo pipefail
