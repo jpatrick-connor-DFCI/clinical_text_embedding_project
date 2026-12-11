@@ -15,6 +15,7 @@ from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
 
 from sksurv.metrics import cumulative_dynamic_auc, integrated_brier_score
+from sksurv.nonparametric import SurvivalFunctionEstimator
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,46 @@ def _make_surv_array(event: np.ndarray, time: np.ndarray) -> np.ndarray:
     return y
 
 
+def _mean_auc_ignoring_nan(auc_curve, y_eval, eval_times):
+    """sksurv's survival-weighted mean AUC, renormalized over computable time points.
+
+    ``cumulative_dynamic_auc`` returns its scalar as an integral of AUC(t) weighted by the
+    drop in the survival function, ``(scores * d).sum() / (1 - s_times[-1])``. That is a
+    plain sum, so a single non-finite AUC(t) makes the whole fold NaN -- and AUC(t) is
+    routinely non-finite at times outside the evaluation fold's support (e.g. before its
+    first event), which discards folds that scored fine at the other 40-plus time points.
+
+    Here the same weights are used but restricted to the finite points and renormalized by
+    the weight actually covered, so a partially-computable curve yields a score instead of
+    NaN. When every point is finite this reproduces the library's value exactly (the weights
+    then sum to ``1 - s_times[-1]``); only otherwise-NaN folds change. Returns NaN when no
+    point is computable or the weights carry no mass, which still marks the fold as failed.
+    """
+    scores = np.asarray(auc_curve, dtype=float)
+    finite = np.isfinite(scores)
+    if not finite.any():
+        return np.nan
+    if scores.size == 1:
+        return float(scores[0])
+
+    estimator = SurvivalFunctionEstimator()
+    estimator.fit(y_eval)
+    s_times = estimator.predict_proba(np.asarray(eval_times, dtype=float))
+    weights = -np.diff(np.r_[1.0, s_times])
+
+    if finite.all():
+        denominator = 1.0 - s_times[-1]
+        if not np.isfinite(denominator) or denominator <= 0:
+            return np.nan
+        return float((scores * weights).sum() / denominator)
+
+    covered = weights[finite]
+    total = covered.sum()
+    if not np.isfinite(total) or total <= 0:
+        return np.nan
+    return float((scores[finite] * covered).sum() / total)
+
+
 def evaluate_surv_model(
     surv_model,
     X_eval,
@@ -73,6 +114,20 @@ def evaluate_surv_model(
         - Integrated Brier Score
         - Concordance index
 
+    Each metric is computed from the linear predictor where it can be and fails on its own:
+
+    - C-index: ``surv_model.score`` (Harrell's C on ``predict``), as before.
+    - AUC(t): ``cumulative_dynamic_auc`` on the linear predictor. Under proportional hazards a
+      patient's cumulative hazard is ``H0(t) * exp(lp)``, so at every t with a finite, positive
+      baseline it ranks patients exactly as ``lp`` does and AUC(t) is identical. It used to be
+      fed the per-patient CHF matrix, which breaks when ``exp(lp)`` overflows in the Breslow
+      baseline (one extreme training patient makes ``H0`` zero or NaN): every CHF then ties
+      (AUC exactly 0.5) or is NaN (the whole row became NaN). The scalar is
+      ``_mean_auc_ignoring_nan``, the CV's own average, which equals sksurv's mean whenever
+      every AUC(t) is finite instead of turning NaN when one is not.
+    - IBS: needs survival probabilities, so it still uses the Breslow baseline; it is NaN when
+      those are not finite instead of taking the other metrics down with it.
+
     Args:
         surv_model: Fitted survival model (CoxPHSurvivalAnalysis or CoxnetSurvivalAnalysis).
         X_eval: Evaluation features as a NumPy-compatible array.
@@ -82,19 +137,33 @@ def evaluate_surv_model(
 
     Returns:
         ``(mean_auc_t, ibs, c_index)`` by default. When ``return_auc_curve`` is
-        true, appends the time-specific AUC array. Returns NaN values on failure.
+        true, appends the time-specific AUC array. A metric that cannot be computed is NaN.
     """
+    eval_times = np.asarray(eval_times, dtype=float)
+    mean_auc_t, ibs, c_index = np.nan, np.nan, np.nan
+    auc_curve = np.full(len(eval_times), np.nan, dtype=float)
     try:
-        chf_funcs = surv_model.predict_cumulative_hazard_function(X_eval, return_array=False)
-        risk_scores = np.vstack([chf(eval_times) for chf in chf_funcs])
-        surv_probs = np.exp(-risk_scores)  # S(t) = exp(-H(t)); IBS requires survival probs in [0,1]
-        auc_curve, mean_auc_t = cumulative_dynamic_auc(y_train, y_eval, risk_scores, eval_times)
-        ibs = integrated_brier_score(y_train, y_eval, surv_probs, eval_times)
         c_index = surv_model.score(X_eval, y_eval)
     except Exception as e:
-        logger.warning("evaluate_surv_model failed: %s", e)
-        mean_auc_t, ibs, c_index = np.nan, np.nan, np.nan
-        auc_curve = np.full(len(eval_times), np.nan, dtype=float)
+        logger.warning("evaluate_surv_model: C-index failed: %s", e)
+    try:
+        linear_predictor = np.asarray(surv_model.predict(X_eval), dtype=float)
+        if not np.isfinite(linear_predictor).all():
+            raise ValueError("non-finite linear predictor")
+        auc_curve, _ = cumulative_dynamic_auc(y_train, y_eval, linear_predictor, eval_times)
+        auc_curve = np.atleast_1d(np.asarray(auc_curve, dtype=float))
+        mean_auc_t = _mean_auc_ignoring_nan(auc_curve, y_eval, eval_times)
+    except Exception as e:
+        logger.warning("evaluate_surv_model: time-dependent AUC failed: %s", e)
+    try:
+        chf_funcs = surv_model.predict_cumulative_hazard_function(X_eval, return_array=False)
+        cum_hazard = np.vstack([chf(eval_times) for chf in chf_funcs])
+        surv_probs = np.exp(-cum_hazard)  # S(t) = exp(-H(t)); IBS requires survival probs in [0,1]
+        if not np.isfinite(surv_probs).all():
+            raise ValueError("non-finite survival probabilities (Breslow baseline overflow)")
+        ibs = integrated_brier_score(y_train, y_eval, surv_probs, eval_times)
+    except Exception as e:
+        logger.warning("evaluate_surv_model: integrated Brier score failed: %s", e)
     result = (mean_auc_t, ibs, c_index)
     if return_auc_curve:
         return (*result, np.asarray(auc_curve, dtype=float))

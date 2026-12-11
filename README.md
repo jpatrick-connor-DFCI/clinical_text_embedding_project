@@ -315,6 +315,11 @@ for redistribution; see [`pipelines/note_transformer/README.md`](pipelines/note_
   rendered via the R scripts in `R/`. `notebooks/4_figures/` drives both steps.
 - Running on the cluster: `slurm/launch_*.sh` build manifests and submit the array jobs. They
   default `PROJECT_ROOT` to the cluster checkout path; override it to run elsewhere.
+- Repairing Cox outputs: `notebooks/6_debugging/03_cox_output_audit.ipynb` lists missing and broken
+  outputs of the full-cohort, risk-score and feature-comparison runs.
+  `python -m pipelines.training.build_cox_rerun_manifest [--quarantine]` turns that into one
+  cost-packed manifest and moves the broken files aside, without deleting them. Then
+  `slurm/launch_cox_rerun.sh` re-runs every row through its own runner.
 
 ## Configuration and validation
 
