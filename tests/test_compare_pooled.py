@@ -145,11 +145,17 @@ def test_notebook_runs_end_to_end_on_a_synthetic_sweep(tmp_path):
     manifest = tmp_path / "tasks.tsv"
     manifest.write_text("".join(f"{s}\t{e}\n" for s, e in ENDPOINTS))
     nb = nbformat.read(NOTEBOOK, as_version=4)
-    env = {"CTEP_DATA_PATH": str(data) + "/", "NT_COMPARE_MANIFEST": str(manifest), "NT_COMPARE_N_BOOT": "30"}
+    fig_dir = tmp_path / "figures"
+    env = {"CTEP_DATA_PATH": str(data) + "/", "NT_COMPARE_MANIFEST": str(manifest), "NT_COMPARE_N_BOOT": "30",
+           "TRANSFORMER_FIGURES_OUT": str(fig_dir) + "/"}
     old = {k: os.environ.get(k) for k in env}
     os.environ.update(env)
+    figures_nb = nbformat.read(REPO_ROOT / "notebooks" / "transformer_figures.ipynb", as_version=4)
     try:
         nbclient.NotebookClient(nb, timeout=600, kernel_name="python3",
+                                resources={"metadata": {"path": str(REPO_ROOT / "notebooks")}}).execute()
+        # transformer_figures.ipynb redraws these from the saved CSVs (attention outputs absent: skipped)
+        nbclient.NotebookClient(figures_nb, timeout=600, kernel_name="python3",
                                 resources={"metadata": {"path": str(REPO_ROOT / "notebooks")}}).execute()
     finally:
         for k, v in old.items():
@@ -164,3 +170,7 @@ def test_notebook_runs_end_to_end_on_a_synthetic_sweep(tmp_path):
     images = sum(1 for c in nb.cells if c.cell_type == "code" for o in c.get("outputs", [])
                  if "image/png" in o.get("data", {}))
     assert images == 5
+    for name in ("holdout_aligned_scatter", "within_folds_death_met_forest", "within_folds_icd3_scatter",
+                 "within_folds_icd3_chapters", "within_folds_by_landmark"):
+        for fmt in ("png", "pdf"):
+            assert (fig_dir / fmt / f"{name}.{fmt}").stat().st_size > 0, (name, fmt)

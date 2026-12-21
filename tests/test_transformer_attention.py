@@ -145,6 +145,22 @@ class AttentionExtractionTests(unittest.TestCase):
         for name in ("notes_effect_summary.csv", "note_type_summary.csv", "attention_occlusion_agreement.csv"):
             self.assertTrue(os.path.exists(os.path.join(out_dir, name)), name)
 
+        # transformer_figures reads these outputs back and saves every attention figure
+        from pipelines.note_transformer import transformer_figures as tf
+        loaded = tf.load_attention(out_dir, landmark=2.0)
+        self.assertEqual(sorted(loaded["notes"]["endpoint"].unique()), ["death_met:death", "death_met:lungM"])
+        fig_dir = os.path.join(out_dir, "figs")
+        figs = {"effect": tf.fig_notes_effect(loaded["notes"]), "recency": tf.fig_recency(loaded["recency"]),
+                "types": tf.fig_note_type_enrichment(loaded["note_type"]),
+                "agree": tf.fig_agreement(loaded["notes"], min_notes=2),
+                "cases": tf.fig_case_timelines(loaded["notes"], "death_met:death", min_notes=2, landmark=2.0)}
+        for name, fig in figs.items():
+            self.assertIsNotNone(fig, name)
+            for path in tf.save_fig(fig, name, fig_dir):
+                self.assertGreater(os.path.getsize(path), 0)
+            plt.close(fig)
+        self.assertIsNone(tf.fig_notes_effect(pl.DataFrame()))
+
 
 if __name__ == "__main__":
     unittest.main()

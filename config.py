@@ -68,6 +68,11 @@ FIGURE_OUT_DIR = os.environ.get(
 )
 PNG_OUT_DIR = os.path.join(FIGURE_OUT_DIR, "png/")
 PDF_OUT_DIR = os.path.join(FIGURE_OUT_DIR, "pdf/")
+# Note-transformer figures (notebooks/transformer_figures.ipynb), kept apart from the manuscript figures.
+TRANSFORMER_FIGURE_OUT_DIR = os.environ.get(
+    "TRANSFORMER_FIGURES_OUT",
+    "/data/gusev/USERS/jpconnor/figures/clinical_text_embedding_project/transformer_testing/",
+)
 
 # --- PROFILE clinical source data (read-only inputs owned by Gusev lab, not this project) ---
 PROFILE_PATH = "/data/gusev/PROFILE/CLINICAL/"
